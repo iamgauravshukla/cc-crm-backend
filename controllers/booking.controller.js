@@ -76,10 +76,14 @@ const pushBookingDateFilters = (conds, params, idx, q) => {
     conds.push(`booking_date >= $${idx++}::date AND booking_date <= $${idx++}::date`);
     params.push(q.createdStartDate, q.createdEndDate);
   } else if (q.createdDateRange && q.createdDateRange !== 'all') {
-    if (q.createdDateRange === 'today') {
-      conds.push(`booking_date = ${TODAY}`);
-    } else {
-      const d = { last7: 7, last30: 30, last90: 90 }[q.createdDateRange];
+    const r = q.createdDateRange;
+    if      (r === 'today')     conds.push(`booking_date = ${TODAY}`);
+    else if (r === 'yesterday') conds.push(`booking_date = ${TODAY} - 1`);
+    else if (r === 'thisWeek')  conds.push(`booking_date >= DATE_TRUNC('week', ${TODAY})::date AND booking_date <= ${TODAY}`);
+    else if (r === 'thisMonth') conds.push(`DATE_TRUNC('month', booking_date) = DATE_TRUNC('month', ${TODAY})`);
+    else if (r === 'lastMonth') conds.push(`DATE_TRUNC('month', booking_date) = DATE_TRUNC('month', ${TODAY} - INTERVAL '1 month')`);
+    else {
+      const d = { last7: 7, last30: 30, last90: 90 }[r];
       if (d) conds.push(`booking_date >= ${TODAY} - INTERVAL '${d} days'`);
     }
   }
@@ -133,6 +137,73 @@ const pushTextFilters = (conds, params, idx, q) => {
   return idx;
 };
 
+// Extra Master Bookings filters (treatment, payment, validation queues, contact
+// coverage, flags, follow-ups, age/price ranges). Shared by getOldBookings and
+// exportBookings so the table and its CSV always agree.
+const pushAdvancedFilters = (conds, params, idx, q) => {
+  const list = (v) => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+  const lower = (v) => list(v).map(x => x.toLowerCase());
+  const inNotIn = (incRaw, excRaw, colExpr) => {
+    const inc = lower(incRaw), exc = lower(excRaw);
+    if (inc.length) { conds.push(`${colExpr} = ANY($${idx++}::text[])`); params.push(inc); }
+    if (exc.length) { conds.push(`NOT (${colExpr} = ANY($${idx++}::text[]))`); params.push(exc); }
+  };
+  inNotIn(q.treatment, q.treatmentNot, `LOWER(TRIM(COALESCE(treatment,'')))`);
+  inNotIn(q.underageStatus, q.underageStatusNot, `LOWER(COALESCE(underage_status,'approved'))`);
+  inNotIn(q.dbStatus, q.dbStatusNot, `LOWER(COALESCE(db_status,'approved'))`);
+
+  // Payment mode — stored free-text ("Cash Payment", "Cash", "Credit Card"…), so match by family
+  const PAY = {
+    cash:    `payment_mode ILIKE '%cash%'`,
+    credit:  `payment_mode ILIKE '%credit%'`,
+    debit:   `payment_mode ILIKE '%debit%'`,
+    unknown: `(NULLIF(TRIM(payment_mode),'') IS NULL OR payment_mode ILIKE 'no data')`,
+  };
+  const payIn = lower(q.paymentMode).map(k => PAY[k]).filter(Boolean);
+  const payNot = lower(q.paymentModeNot).map(k => PAY[k]).filter(Boolean);
+  if (payIn.length)  conds.push(`(${payIn.join(' OR ')})`);
+  if (payNot.length) conds.push(`NOT (${payNot.join(' OR ')})`);
+
+  // Contact coverage
+  const HAS_P = `NULLIF(phone_norm,'') IS NOT NULL`, HAS_E = `NULLIF(email_norm,'') IS NOT NULL`;
+  const CONTACT = {
+    both:      `${HAS_P} AND ${HAS_E}`,
+    phoneOnly: `${HAS_P} AND NOT ${HAS_E}`,
+    emailOnly: `${HAS_E} AND NOT ${HAS_P}`,
+    hasPhone:  HAS_P,
+    none:      `NOT ${HAS_P} AND NOT ${HAS_E}`,
+  };
+  if (CONTACT[q.contact]) conds.push(`(${CONTACT[q.contact]})`);
+
+  // Flags — "is" = every selected flag set, "is not" = none of them set
+  const FLAG = {
+    promohunter: 'is_promo_hunter', companion: 'is_companion', ots: 'is_ots',
+    cancelvalidated: 'cancel_validation', followup: '(follow_up_date IS NOT NULL)',
+  };
+  for (const k of lower(q.flags).map(x => x.replace(/[^a-z]/g, ''))) if (FLAG[k]) conds.push(`COALESCE(${FLAG[k]}, false)`);
+  for (const k of lower(q.flagsNot).map(x => x.replace(/[^a-z]/g, ''))) if (FLAG[k]) conds.push(`NOT COALESCE(${FLAG[k]}, false)`);
+
+  // Follow-up due
+  const TODAY = "(NOW() AT TIME ZONE 'Asia/Manila')::date";
+  const FU = {
+    today:   `follow_up_date = ${TODAY}`,
+    overdue: `follow_up_date < ${TODAY}`,
+    next7:   `follow_up_date > ${TODAY} AND follow_up_date <= ${TODAY} + 7`,
+    any:     `follow_up_date IS NOT NULL`,
+  };
+  if (FU[q.followUp]) conds.push(FU[q.followUp]);
+
+  // Numeric ranges
+  const num = (v) => (v === undefined || v === null || v === '' || isNaN(Number(v))) ? null : Number(v);
+  const range = (min, max, col) => {
+    if (num(min) !== null) { conds.push(`${col} >= $${idx++}`); params.push(num(min)); }
+    if (num(max) !== null) { conds.push(`${col} <= $${idx++}`); params.push(num(max)); }
+  };
+  range(q.ageMin, q.ageMax, 'age');
+  range(q.priceMin, q.priceMax, 'total_price');
+  return idx;
+};
+
 // ── Per-widget "refine" filters ──────────────────────────────────────────────
 // Each report widget can carry conditions on branch / status / agent / date-range,
 // with is / isNot / isLike operators, combined by AND or OR. They REFINE (narrow)
@@ -183,6 +254,7 @@ const evalWidgetCondition = (row, c, ctx) => {
   if (c.field === 'branch') return txt('branch');
   if (c.field === 'status') return txt('booking_status');
   if (c.field === 'agent')  return txt('agent');
+  if (c.field === 'treatment') return txt('treatment');
   // Date fields: bookingSchedule → appointment_date, bookedOn → booking_date.
   // (dateRange kept as an alias of bookingSchedule for backward compatibility.)
   if (c.field === 'bookingSchedule' || c.field === 'dateRange' || c.field === 'bookedOn') {
@@ -392,6 +464,7 @@ class BookingController {
         createdStartDate, createdEndDate, createdDateRange,
         appointmentStartDate, appointmentEndDate, appointmentDateRange,
       });
+      idx = pushAdvancedFilters(conds, params, idx, req.query);
 
       // Search filter
       if (search) {
@@ -916,7 +989,7 @@ class BookingController {
       const { rows } = await pool.query(`
         SELECT branch, booking_status, appointment_date, created_at, booking_date, total_price,
                agent, cancellation_time, underage_cancellation, underage_status, db_status, follow_up_date,
-               is_promo_hunter
+               is_promo_hunter, treatment
         FROM bookings
         WHERE record_status != 'DELETED'
           AND (
@@ -948,6 +1021,8 @@ class BookingController {
         overallBookingsTomorrow: { total: 0, revenue: 0, count: 0, byBranch: {} },
         arrivalsToday:           { count: 0, byBranch: {}, byStatus: { 'Arrived & bought': 0, 'Arrived not potential': 0 } },
         boughtToday:             { count: 0, revenue: 0, comebackCount: 0 },
+        // Comeback & bought today — kept out of every other section, shown on its own
+        comebackToday:           { count: 0, revenue: 0, byBranch: {} },
         noShowsToday:            0,
         promoHuntersToday:       0,
         followUpsDueToday:       0
@@ -962,8 +1037,18 @@ class BookingController {
       for (const r of rows) {
         const branch  = r.branch || 'Unknown';
         const status  = (r.booking_status || '').toLowerCase().replace(/\s+/g, ' ').trim();
-        // "Comeback & Bought" is excluded from the entire Daily Report folder (#20)
-        if (status === 'comeback & bought') continue;
+        // "Comeback & Bought" is excluded from every Daily Report section (#20) and
+        // reported only in its own Comeback section.
+        if (status === 'comeback & bought') {
+          const apptC = r.appointment_date ? new Date(r.appointment_date).toISOString().split('T')[0] : null;
+          if (apptC === todayStr && matchesWidgetFilter(r, F.comeback, ctx)) {
+            const p = parseFloat(r.total_price) || 0;
+            rpts.comebackToday.count++; rpts.comebackToday.revenue += p;
+            rpts.boughtToday.comebackCount++;
+            inc(rpts.comebackToday.byBranch, branch, p);
+          }
+          continue;
+        }
         const apptStr    = r.appointment_date ? new Date(r.appointment_date).toISOString().split('T')[0] : null;
         const bookingStr = r.booking_date    ? new Date(r.booking_date).toISOString().split('T')[0]     : null;
         const price      = parseFloat(r.total_price) || 0;
@@ -1070,6 +1155,7 @@ class BookingController {
         WHERE record_status != 'DELETED'
           AND booking_date = (NOW() AT TIME ZONE 'Asia/Manila')::date
           AND appointment_date = (NOW() AT TIME ZONE 'Asia/Manila')::date
+          AND LOWER(booking_status) <> 'comeback & bought'
       `);
       res.json({ success: true, bookings: rows.filter(r => matchesWidgetFilter(r, wf, ctx)).map(mapDrilldown) });
     } catch (err) {
@@ -1090,6 +1176,7 @@ class BookingController {
           AND booking_date = (NOW() AT TIME ZONE 'Asia/Manila')::date
           AND appointment_date >= (NOW() AT TIME ZONE 'Asia/Manila')::date
           AND appointment_date <= (NOW() AT TIME ZONE 'Asia/Manila')::date + 7
+          AND LOWER(booking_status) <> 'comeback & bought'
       `);
       res.json({ success: true, bookings: rows.filter(r => matchesWidgetFilter(r, wf, ctx)).map(mapDrilldown) });
     } catch (err) {
@@ -1206,7 +1293,7 @@ class BookingController {
       const [{ rows }, { rows: cancelRows }] = await Promise.all([
         pool.query(`
           SELECT branch, booking_status, appointment_date, created_at, booking_date, total_price,
-                 payment_mode, agent, is_promo_hunter
+                 payment_mode, agent, is_promo_hunter, treatment
           FROM bookings
           WHERE record_status != 'DELETED'
             AND appointment_date >= (NOW() AT TIME ZONE 'Asia/Manila')::date
@@ -1215,7 +1302,7 @@ class BookingController {
         // Cancellation per Branch — Status = Cancelled or Promo Hunter, Booked on = Today.
         // Fetch rows (not grouped) so the widget's own refine filter can apply per row.
         pool.query(`
-          SELECT branch, booking_status, appointment_date, booking_date, agent, total_price
+          SELECT branch, booking_status, appointment_date, booking_date, agent, total_price, treatment
           FROM bookings
           WHERE record_status != 'DELETED'
             AND (LOWER(booking_status) LIKE '%cancel%' OR is_promo_hunter)
@@ -1243,11 +1330,15 @@ class BookingController {
       const next7EndStr = phFmt.format(now + 7 * 86400000);
 
       const schedToday = {}, arrToday = {}, schedTomorrow = {}, next7 = {}, otsMap = {};
+      // "Comeback & bought" = returning clients who bought again. Team rule: they are
+      // not new bookings, so they never count toward Overall / OTS / Additional — they
+      // get their own column and chart instead.
+      const comebackToday = {};
       // Simple-view daily summary: per-branch status breakdown for today (unfiltered —
       // it is the plain snapshot the team shares, matching the printed report)
       const daily = {};
       const dailyRow = (br) => daily[br] || (daily[br] = {
-        overall: 0, ots: 0, additional: 0,
+        overall: 0, ots: 0, additional: 0, comeback: 0,
         arrivedBought: 0, arrivedNotPotential: 0, inTreatment: 0,
         cancelled: 0, noShow: 0, promoHunter: 0, upcoming: 0,
       });
@@ -1289,14 +1380,17 @@ class BookingController {
         const inNext7    = apptStr > tomorrowStr && apptStr <= next7EndStr; // day+2 .. day+7
 
         // Roster for the arrival-rate denominator (everyone still expected today, excl. cancelled)
-        if (!cancelled && isToday) schedTodayRoster++;
+        const isComeback = status === 'comeback & bought';
+        if (!cancelled && !isComeback && isToday) schedTodayRoster++;
 
         // Simple-view daily summary — every booking scheduled for today, split by outcome
-        if (isToday) {
+        if (isToday && isComeback) {
+          dailyRow(branch).comeback++;
+        } else if (isToday) {
           const d = dailyRow(branch);
           d.overall++;
           if (bookedToday) d.ots++; else d.additional++;
-          if (status === 'arrived & bought' || status === 'comeback & bought') d.arrivedBought++;
+          if (status === 'arrived & bought') d.arrivedBought++;
           else if (status === 'arrived not potential') d.arrivedNotPotential++;
           else if (status.includes('treatment')) d.inTreatment++;
           else if (cancelled) d.cancelled++;
@@ -1315,7 +1409,10 @@ class BookingController {
         // Schedules today — EVERY booking scheduled for today, regardless of status
         // (Monday's widget has a single condition: Booking Schedule = Today; it counts
         // Cancelled / Promo Hunter / Arrived / etc. alike). Booked-on splits OTS vs Additional.
-        if (isToday && matchesWidgetFilter(r, F.today, ctx)) {
+        if (isToday && isComeback && matchesWidgetFilter(r, F.comeback, ctx)) {
+          inc(comebackToday, branch, price);
+        }
+        if (isToday && !isComeback && matchesWidgetFilter(r, F.today, ctx)) {
           inc(schedToday, branch, price);
           if (bookedToday) { otsT++; otsRev += price; }
           else             { otsAddit++; additRev += price; }
@@ -1329,9 +1426,8 @@ class BookingController {
           if (bookedToday) arrOTS++; else arrAddit++;
         }
 
-        // Bought today (arrived & bought + comeback & bought)
-        if (isToday &&
-            (status === 'arrived & bought' || status === 'comeback & bought')) {
+        // Bought today — new clients only; comeback purchases are reported separately
+        if (isToday && status === 'arrived & bought') {
           boughtTodayCount++;
           boughtTodayRevenue += price;
         }
@@ -1383,6 +1479,7 @@ class BookingController {
           totalSchedulesNext7:    { otsNext7, additionalNext7: additNext7, byBranch: next7, total: sumCount(next7) },
           totalOTS:               { byBranch: otsMap, total: sumCount(otsMap) },
           cancellationsToday:     { byBranch: cancellations, total: sumCount(cancellations) },
+          comebackToday:          { byBranch: comebackToday, total: sumCount(comebackToday), revenue: sumRev(comebackToday) },
           dailySummary: {
             byBranch: daily,
             totals: Object.values(daily).reduce((t, d) => {
@@ -1408,7 +1505,7 @@ class BookingController {
   async getCCReportDrilldown(req, res) {
     try {
       const { section } = req.query;
-      const validSections = ['schedules-today','arrivals','schedules-tomorrow','payment-tomorrow','next7days','ots','cancellations'];
+      const validSections = ['schedules-today','arrivals','schedules-tomorrow','payment-tomorrow','next7days','ots','cancellations','comeback-today'];
       if (!validSections.includes(section)) {
         return res.status(400).json({ error: 'Invalid section. Must be one of: ' + validSections.join(', ') });
       }
@@ -1436,8 +1533,10 @@ class BookingController {
       let SQL = `${SELECT} WHERE record_status != 'DELETED'`;
 
       if (section === 'schedules-today') {
-        // Every booking scheduled for today, any status — mirrors the widget total.
-        SQL += ` AND appointment_date = ${phToday}`;
+        // Every booking scheduled for today except Comeback & bought — mirrors the widget total.
+        SQL += ` AND appointment_date = ${phToday} AND LOWER(booking_status) <> 'comeback & bought'`;
+      } else if (section === 'comeback-today') {
+        SQL += ` AND appointment_date = ${phToday} AND LOWER(booking_status) = 'comeback & bought'`;
       } else if (section === 'arrivals') {
         SQL += ` AND appointment_date = ${phToday} AND LOWER(booking_status) IN ('arrived & bought','arrived not potential')`;
       } else if (section === 'schedules-tomorrow' || section === 'payment-tomorrow') {
@@ -1526,6 +1625,7 @@ class BookingController {
         createdStartDate, createdEndDate, createdDateRange,
         appointmentStartDate, appointmentEndDate, appointmentDateRange,
       });
+      idx = pushAdvancedFilters(conds, params, idx, req.query);
       if (search) {
         const q = `%${search.toLowerCase()}%`;
         conds.push(`(LOWER(COALESCE(first_name,'')) LIKE $${idx} OR LOWER(COALESCE(last_name,'')) LIKE $${idx} OR (LOWER(COALESCE(first_name,'')) || ' ' || LOWER(COALESCE(last_name,''))) LIKE $${idx} OR LOWER(COALESCE(full_name_norm,'')) LIKE $${idx} OR LOWER(COALESCE(email,'')) LIKE $${idx} OR phone LIKE $${idx} OR LOWER(COALESCE(social_media,'')) LIKE $${idx} OR LOWER(COALESCE(agent,'')) LIKE $${idx} OR LOWER(COALESCE(treatment,'')) LIKE $${idx} OR LOWER(COALESCE(branch,'')) LIKE $${idx} OR LOWER(COALESCE(companion_first_name,'')) LIKE $${idx} OR LOWER(COALESCE(companion_last_name,'')) LIKE $${idx} OR (LOWER(COALESCE(companion_first_name,'')) || ' ' || LOWER(COALESCE(companion_last_name,''))) LIKE $${idx} OR LOWER(COALESCE(companion_full_name_norm,'')) LIKE $${idx})`);
