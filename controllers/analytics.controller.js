@@ -356,7 +356,7 @@ async function getAnalytics(req, res) {
     if (previousOverview.totalRevenue > 0) {
       const pct = (currentRevenue - previousOverview.totalRevenue) / previousOverview.totalRevenue * 100;
       insights.push({ type: pct >= 0 ? 'positive' : 'negative',
-        text: `Revenue ${pct >= 0 ? '▲' : '▼'}${Math.abs(pct).toFixed(1)}% vs previous period (₱${Math.round(previousOverview.totalRevenue).toLocaleString()} → ₱${Math.round(currentRevenue).toLocaleString()})` });
+        text: `Revenue ${pct >= 0 ? '▲' : '▼'}${Math.abs(pct).toFixed(1)}% vs previous period (₱${Math.round(previousOverview.totalRevenue).toLocaleString('en-PH')} → ₱${Math.round(currentRevenue).toLocaleString('en-PH')})` });
     }
     if (funnelData.totalBookings > 0) {
       const arrRate  = (funnelData.arrived / funnelData.totalBookings * 100).toFixed(1);
@@ -367,7 +367,7 @@ async function getAnalytics(req, res) {
     if (branch === 'All' && branchPerformance.length > 0) {
       const best = branchPerformance[0];
       insights.push({ type: 'positive',
-        text: `Top branch: ${best.name} — ₱${best.revenue.toLocaleString()} revenue, ${best.arrivalRate}% arrival rate` });
+        text: `Top branch: ${best.name} — ₱${best.revenue.toLocaleString('en-PH')} revenue, ${best.arrivalRate}% arrival rate` });
       const byArr = [...branchPerformance].filter(b => b.totalBookings >= 10).sort((a, b) => a.arrivalRate - b.arrivalRate);
       if (byArr.length > 0 && byArr[0].arrivalRate < 50)
         insights.push({ type: 'warning',
