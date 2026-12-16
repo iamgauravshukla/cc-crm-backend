@@ -22,6 +22,7 @@ router.post('/bulk-status', bookingController.bulkUpdateStatus);
 router.post('/bulk-edit', bookingController.bulkEdit);
 router.post('/bulk-delete', bookingController.bulkDelete);
 router.get('/export',  bookingController.exportBookings);
+router.get('/ids', bookingController.getMatchingIds);
 router.get('/customer', bookingController.getCustomerHistory);
 router.get('/daily-reports', bookingController.getDailyReports);
 router.get('/daily-reports/ots', bookingController.getOTSBookings);

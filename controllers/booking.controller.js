@@ -2,6 +2,30 @@
 const { v4: uuidv4 } = require('uuid');
 const Joi = require('joi');
 const pool = require('../db/pool');
+const { pushColumnFilters, pushSearch, FilterError, FULL_NAME, normValue, likeValue } = require('../services/bookingFilters.service');
+
+const MAX_BULK = 1000;
+
+// Collapse stray spaces in single-line fields before anything is stored or matched,
+// so "Gaurav " and "Gaurav" are always the same customer.
+const SINGLE_LINE_FIELDS = [
+  'firstName', 'lastName', 'phone', 'email', 'socialMedia', 'area', 'freebie', 'promo', 'adInteracted',
+  'companionFirstName', 'companionLastName', 'companionPhone', 'companionFreebie', 'companionArea',
+];
+const cleanLine = (v) => typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : v;
+const cleanBookingInput = (body) => {
+  const d = { ...body };
+  for (const k of SINGLE_LINE_FIELDS) if (k in d) d[k] = cleanLine(d[k]);
+  return d;
+};
+const PHONE_PATTERN = /^[0-9+()\-\s./]{5,30}$/;
+
+// A bad filter is the caller's mistake (400), anything else is ours (500)
+const sendError = (res, err, label, message) => {
+  if (err instanceof FilterError) return res.status(400).json({ error: err.message });
+  console.error(`${label}:`, err);
+  return res.status(500).json({ error: message });
+};
 
 // Validation schema for booking creation
 const bookingSchema = Joi.object({
@@ -28,6 +52,9 @@ const bookingSchema = Joi.object({
   companionTreatment:  Joi.string().allow('', null).optional(),
   companionGender:     Joi.string().valid('Male', 'Female', '').allow('', null).optional(),
   companionArea:       Joi.string().allow('', null).optional(),
+  companionPhone:      Joi.string().pattern(PHONE_PATTERN).allow('', null).optional()
+                          .messages({ 'string.pattern.base': 'Companion number must be a valid phone number' }),
+  promo:               Joi.string().max(200).allow('', null).optional(),
   bookingDetails:      Joi.string().allow('', null).optional(),
   adInteracted:        Joi.string().allow('', null).optional(),
   remarks:             Joi.string().allow('', null).optional(),
@@ -35,7 +62,9 @@ const bookingSchema = Joi.object({
   agent:               Joi.string().required(),
   isOts:               Joi.boolean().default(false),
   isCompanion:         Joi.boolean().default(false),
-  isPromoHunter:       Joi.boolean().default(false)
+  isPromoHunter:       Joi.boolean().default(false),
+  isAdId:              Joi.boolean().default(false),
+  isMetaConversion:    Joi.boolean().default(false)
 });
 
 // ── Activity log helper ───────────────────────────────────────────────────────
@@ -307,12 +336,94 @@ const normalizePaymentMode = v => {
   return v || '';
 };
 
+// Columns editable from the table. `single` ones identify a customer, so they are
+// never written to several bookings at once.
+const BULK_FIELDS = {
+  status:             { label: 'Status', col: 'booking_status', type: 'text', required: true, max: 60 },
+  branch:             { label: 'Branch', col: 'branch', type: 'text', required: true, max: 100 },
+  agent:              { label: 'Agent', col: 'agent', type: 'text', required: true, max: 100 },
+  treatment:          { label: 'Treatment', col: 'treatment', type: 'text', required: true, max: 200 },
+  promo:              { label: 'Promo', col: 'promo', type: 'text', max: 200 },
+  area:               { label: 'Treatment Area', col: 'area', type: 'text', max: 100 },
+  freebie:            { label: 'Freebie', col: 'freebie', type: 'text', max: 200 },
+  paymentMode:        { label: 'Payment Mode', col: 'payment_mode', type: 'text', required: true },
+  totalPrice:         { label: 'Price', col: 'total_price', type: 'price' },
+  age:                { label: 'Age', col: 'age', type: 'age' },
+  gender:             { label: 'Gender', col: 'gender', type: 'text', oneOf: ['Male', 'Female'] },
+  date:               { label: 'Appointment Date', col: 'appointment_date', type: 'date', required: true },
+  time:               { label: 'Appointment Time', col: 'appointment_time', type: 'time', required: true },
+  bookingDate:        { label: 'Booked On', col: 'booking_date', type: 'date', required: true },
+  followUpDate:       { label: 'Follow-up Date', col: 'follow_up_date', type: 'date' },
+  adInteracted:       { label: 'Ad Interacted', col: 'ad_interacted', type: 'text', max: 200 },
+  bookingDetails:     { label: 'Booking Details', col: 'booking_details', type: 'multiline' },
+  remarks:            { label: 'Remarks', col: 'remarks', type: 'multiline' },
+  purchaseDetails:    { label: 'Purchase Details', col: 'purchase_details', type: 'multiline' },
+  companionTreatment: { label: 'Companion Treatment', col: 'companion_treatment', type: 'text', max: 200 },
+  companionAge:       { label: 'Companion Age', col: 'companion_age', type: 'age' },
+  companionGender:    { label: 'Companion Gender', col: 'companion_gender', type: 'text', oneOf: ['Male', 'Female'] },
+  companionFreebie:   { label: 'Companion Freebie', col: 'companion_freebie', type: 'text', max: 200 },
+  companionArea:      { label: 'Companion Area', col: 'companion_area', type: 'text', max: 100 },
+  underageStatus:     { label: 'Underage Status', col: 'underage_status', type: 'text', required: true, oneOf: ['Approved', 'Pending', 'Rejected'] },
+  dbStatus:           { label: 'Double Booking Status', col: 'db_status', type: 'text', required: true, oneOf: ['Approved', 'Pending', 'Rejected'] },
+  cancelValidation:   { label: 'Cancel Validation', col: 'cancel_validation', type: 'bool' },
+  isOts:              { label: 'OTS', col: 'is_ots', type: 'bool' },
+  isCompanion:        { label: 'With Companion', col: 'is_companion', type: 'bool' },
+  isAdId:             { label: 'Ad ID Status', col: 'is_ad_id', type: 'bool' },
+  isMetaConversion:   { label: 'Meta Conversion', col: 'is_meta_conversion', type: 'bool' },
+  isPromoHunter:      { label: 'Promo Hunter', col: 'is_promo_hunter', type: 'bool' },
+  isHighPriority:     { label: 'High Priority', col: 'is_high_priority', type: 'bool' },
+  doNotCall:          { label: 'Do Not Call', col: 'do_not_call', type: 'bool' },
+  firstName:          { label: 'First Name', col: 'first_name', type: 'text', required: true, max: 100, single: true },
+  lastName:           { label: 'Last Name', col: 'last_name', type: 'text', required: true, max: 100, single: true },
+  phone:              { label: 'Phone', col: 'phone', type: 'text', required: true, max: 30, single: true },
+  email:              { label: 'Email', col: 'email', type: 'text', max: 200, single: true },
+  socialMedia:        { label: 'Instagram', col: 'social_media', type: 'text', max: 200, single: true },
+  companionFirstName: { label: 'Companion First Name', col: 'companion_first_name', type: 'text', max: 100, single: true },
+  companionLastName:  { label: 'Companion Last Name', col: 'companion_last_name', type: 'text', max: 100, single: true },
+  companionPhone:     { label: 'Companion Number', col: 'companion_phone', type: 'phone', single: true },
+};
+const IDENTITY_COLS = new Set(['first_name', 'last_name', 'phone', 'email', 'social_media', 'companion_first_name', 'companion_last_name']);
+
+const parseBulkValue = (def, raw) => {
+  if (def.type === 'bool') return typeof raw === 'boolean' ? { value: raw } : { error: 'must be checked or unchecked' };
+  const v = def.type === 'multiline' ? String(raw ?? '').trim() : cleanLine(String(raw ?? ''));
+  if (!v) return def.required || def.type === 'price' ? { error: 'cannot be empty' } : { value: null };
+  if (def.max && v.length > def.max) return { error: `must be ${def.max} characters or fewer` };
+  if (def.oneOf && !def.oneOf.includes(v)) return { error: `must be one of ${def.oneOf.join(', ')}` };
+  switch (def.type) {
+    case 'price': { const n = Number(v); return Number.isFinite(n) && n >= 0 ? { value: Math.round(n * 100) / 100 } : { error: 'must be 0 or more' }; }
+    case 'age':   { const n = Number(v); return Number.isInteger(n) && n >= 1 && n <= 150 ? { value: n } : { error: 'must be between 1 and 150' }; }
+    case 'date':  return /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(Date.parse(v)) ? { value: v } : { error: 'is not a valid date' };
+    case 'time':  return /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? { value: formatTime12h(v) } : { error: 'is not a valid time' };
+    case 'phone': return PHONE_PATTERN.test(v) ? { value: v } : { error: 'is not a valid phone number' };
+    default:      return { value: v };
+  }
+};
+
+// WHERE shared by the Master Bookings table, its CSV export and "select all matching",
+// so all three always describe exactly the same rows.
+const buildListWhere = (q) => {
+  const str = (v) => (v || '').trim();
+  const conds = ["record_status != 'DELETED'"], params = [];
+  let idx = pushTextFilters(conds, params, 1, {
+    branch: str(q.branch), branchNot: q.branchNot,
+    status: str(q.status), statusNot: q.statusNot,
+    agent:  str(q.agent),  agentNot:  q.agentNot,
+    gender: str(q.gender),
+  });
+  idx = pushBookingDateFilters(conds, params, idx, q);
+  idx = pushAdvancedFilters(conds, params, idx, q);
+  idx = pushColumnFilters(conds, params, idx, q.cf);
+  pushSearch(conds, params, idx, q.search);
+  return { where: `WHERE ${conds.join(' AND ')}`, params };
+};
+
 class BookingController {
 
   // ── createBooking ──────────────────────────────────────────────────────────
   async createBooking(req, res) {
     try {
-      const { error, value } = bookingSchema.validate(req.body);
+      const { error, value } = bookingSchema.validate(cleanBookingInput(req.body || {}));
       if (error) return res.status(400).json({ error: error.details[0].message });
 
       const d = value;
@@ -351,7 +462,7 @@ class BookingController {
       const emailNorm   = normalizeEmail(d.email);
       const phoneNorm   = (d.phone        || '').replace(/\D/g, '');
       const socialNorm  = (d.socialMedia  || '').toLowerCase().trim();
-      const fullName    = `${d.firstName} ${d.lastName}`.toLowerCase().trim();
+      const fullName    = normValue(`${d.firstName} ${d.lastName}`);
       const companionFN = (d.companionFirstName || '').trim() && (d.companionLastName || '').trim()
         ? `${d.companionFirstName} ${d.companionLastName}`.toLowerCase().trim()
         : '';
@@ -370,7 +481,8 @@ class BookingController {
           email_norm, phone_norm, social_norm, full_name_norm, companion_full_name_norm,
           promo_hunter_status, match_reason, matched_source, matched_row, last_checked_at,
           is_ots, is_ad_id, is_companion, is_high_priority, is_meta_conversion, is_promo_hunter,
-          follow_up_date, underage_status, db_status
+          follow_up_date, underage_status, db_status,
+          promo, companion_phone
         ) VALUES (
           $1,'ACTIVE',$2,
           $3,$4,
@@ -383,8 +495,9 @@ class BookingController {
           $28,$29,$30,$31,
           $32,$33,$34,$35,$36,
           $37,$38,$39,$40,$2,
-          $42,false,$43,false,false,$44,
-          $41,$45,'Pending'
+          $42,$46,$43,false,$47,$44,
+          $41,$45,'Pending',
+          $48,$49
         )`,
         [
           recordId, now,
@@ -402,7 +515,11 @@ class BookingController {
           d.isOts === true,        // $42 is_ots
           d.isCompanion === true,  // $43 is_companion
           isPromoHunter,           // $44 is_promo_hunter
-          underageStatus           // $45 underage_status (age ≥ 27 → Approved)
+          underageStatus,          // $45 underage_status (age ≥ 27 → Approved)
+          d.isAdId === true,           // $46 is_ad_id (ad ID was entered incorrectly)
+          d.isMetaConversion === true, // $47 is_meta_conversion
+          d.promo || null,             // $48
+          d.companionPhone || null     // $49
         ]
       );
 
@@ -432,49 +549,10 @@ class BookingController {
     try {
       const page      = Math.max(1, parseInt(req.query.page)  || 1);
       const limit     = Math.min(200, parseInt(req.query.limit) || 50);
-      const search    = (req.query.search    || '').trim();
-      const branch    = (req.query.branch    || '').trim();
-      const status    = (req.query.status    || '').trim();
-      const agent     = (req.query.agent     || '').trim();
-      const gender    = (req.query.gender    || '').trim();
       const sortOrder = req.query.sortOrder  || 'newest';
       const sortField = req.query.sortField  || 'appointment_date';
 
-      const createdDateRange    = req.query.createdDateRange;
-      const createdStartDate    = req.query.createdStartDate;
-      const createdEndDate      = req.query.createdEndDate;
-      const appointmentDateRange = req.query.appointmentDateRange;
-      const appointmentStartDate = req.query.appointmentStartDate;
-      const appointmentEndDate   = req.query.appointmentEndDate;
-
-      const conds  = ["record_status != 'DELETED'"];
-      const params = [];
-      let   idx    = 1;
-
-      // Branch / Status / Agent / Gender filters (is + is-not combinable) — shared with exportBookings
-      idx = pushTextFilters(conds, params, idx, {
-        branch, branchNot: req.query.branchNot,
-        status, statusNot: req.query.statusNot,
-        agent,  agentNot:  req.query.agentNot,
-        gender,
-      });
-
-      // Booked On (booking_date) + Appointment-date filters — shared with exportBookings
-      idx = pushBookingDateFilters(conds, params, idx, {
-        createdStartDate, createdEndDate, createdDateRange,
-        appointmentStartDate, appointmentEndDate, appointmentDateRange,
-      });
-      idx = pushAdvancedFilters(conds, params, idx, req.query);
-
-      // Search filter
-      if (search) {
-        const q = `%${search.toLowerCase()}%`;
-        conds.push(`(LOWER(COALESCE(first_name,'')) LIKE $${idx} OR LOWER(COALESCE(last_name,'')) LIKE $${idx} OR (LOWER(COALESCE(first_name,'')) || ' ' || LOWER(COALESCE(last_name,''))) LIKE $${idx} OR LOWER(COALESCE(full_name_norm,'')) LIKE $${idx} OR LOWER(COALESCE(email,'')) LIKE $${idx} OR phone LIKE $${idx} OR LOWER(COALESCE(social_media,'')) LIKE $${idx} OR LOWER(COALESCE(agent,'')) LIKE $${idx} OR LOWER(COALESCE(treatment,'')) LIKE $${idx} OR LOWER(COALESCE(branch,'')) LIKE $${idx} OR LOWER(COALESCE(companion_first_name,'')) LIKE $${idx} OR LOWER(COALESCE(companion_last_name,'')) LIKE $${idx} OR (LOWER(COALESCE(companion_first_name,'')) || ' ' || LOWER(COALESCE(companion_last_name,''))) LIKE $${idx} OR LOWER(COALESCE(companion_full_name_norm,'')) LIKE $${idx})`);
-        params.push(q);
-        idx++;
-      }
-
-      const WHERE  = `WHERE ${conds.join(' AND ')}`;
+      const { where: WHERE, params } = buildListWhere(req.query);
       const ORDER  = sortOrder === 'oldest' ? 'ASC' : 'DESC';
       const OFFSET = (page - 1) * limit;
       const ALLOWED_SORT = { appointment_date: 'appointment_date', booking_date: 'booking_date', age: 'age' };
@@ -512,7 +590,7 @@ class BookingController {
             companion_freebie, companion_area,
             promo_hunter_status,
             cancel_validation, underage_cancellation, underage_status, db_status,
-            remarks, purchase_details,
+            remarks, purchase_details, promo, companion_phone,
             is_ots, is_ad_id, is_companion, is_high_priority, is_meta_conversion, is_promo_hunter,
             do_not_call, is_rescheduled,
             follow_up_date, booking_date, booking_time,
@@ -563,6 +641,8 @@ class BookingController {
         dbStatus:           r.db_status            || 'Approved',
         remarks:            r.remarks              || '',
         purchaseDetails:    r.purchase_details      || '',
+        promo:              r.promo                 || '',
+        companionPhone:     r.companion_phone       || '',
         isOts:             r.is_ots              || false,
         isAdId:            r.is_ad_id            || false,
         isCompanion:       r.is_companion        || false,
@@ -584,8 +664,7 @@ class BookingController {
         pagination: { page, limit, total, totalPages, hasNext: page < totalPages, hasPrev: page > 1 }
       });
     } catch (err) {
-      console.error('Get old bookings error:', err);
-      res.status(500).json({ error: 'Failed to fetch bookings' });
+      sendError(res, err, 'Get old bookings error', 'Failed to fetch bookings');
     }
   }
 
@@ -635,6 +714,8 @@ class BookingController {
           companionArea:      r.companion_area        || '',
           remarks:            r.remarks              || '',
           purchaseDetails:    r.purchase_details      || '',
+          promo:              r.promo                 || '',
+          companionPhone:     r.companion_phone       || '',
           promoHunterStatus:  r.promo_hunter_status   || '',
           cancelValidation:   r.cancel_validation     || false,
           underageValidation: r.underage_cancellation || false,
@@ -664,8 +745,15 @@ class BookingController {
   async updateBooking(req, res) {
     try {
       const recordId = req.params.id;
-      const d        = req.body;
+      const d        = cleanBookingInput(req.body || {});
       const user     = req.user;
+
+      if (d.companionPhone && !PHONE_PATTERN.test(d.companionPhone)) {
+        return res.status(400).json({ error: 'Companion number must be a valid phone number' });
+      }
+      if (d.promo && d.promo.length > 200) {
+        return res.status(400).json({ error: 'Promo must be 200 characters or fewer' });
+      }
 
       // Guard against client-side float drift on the price — store clean 2-decimal pesos.
       if (d.totalPrice !== undefined && d.totalPrice !== null && d.totalPrice !== '') {
@@ -704,7 +792,7 @@ class BookingController {
       const emailNorm   = normalizeEmail(d.email || cur.email);
       const phoneNorm   = (d.phone       || cur.phone        || '').replace(/\D/g, '');
       const socialNorm  = (d.socialMedia || cur.social_media || '').toLowerCase().trim();
-      const fullName    = `${d.firstName || cur.first_name || ''} ${d.lastName || cur.last_name || ''}`.toLowerCase().trim();
+      const fullName    = normValue(`${d.firstName || cur.first_name || ''} ${d.lastName || cur.last_name || ''}`);
       const companionFN = (d.companionFirstName || cur.companion_first_name || '').trim() &&
                           (d.companionLastName  || cur.companion_last_name  || '').trim()
         ? `${d.companionFirstName || cur.companion_first_name || ''} ${d.companionLastName || cur.companion_last_name || ''}`.toLowerCase().trim()
@@ -756,7 +844,9 @@ class BookingController {
           booking_time     = $42,
           do_not_call      = $43,
           is_rescheduled   = $44,
-          is_promo_hunter  = $46
+          is_promo_hunter  = $46,
+          promo            = $47,
+          companion_phone  = $48
         WHERE record_id = $45
       `, [
         d.branch           || cur.branch,
@@ -800,7 +890,9 @@ class BookingController {
         d.doNotCall      !== undefined ? d.doNotCall      : cur.do_not_call,
         d.isRescheduled  !== undefined ? d.isRescheduled  : cur.is_rescheduled,
         recordId,
-        d.isPromoHunter  !== undefined ? d.isPromoHunter  : cur.is_promo_hunter
+        d.isPromoHunter  !== undefined ? d.isPromoHunter  : cur.is_promo_hunter,
+        d.promo          !== undefined ? (d.promo || null)          : cur.promo,
+        d.companionPhone !== undefined ? (d.companionPhone || null) : cur.companion_phone
       ]);
 
       // Compute diff and log activity
@@ -832,6 +924,8 @@ class BookingController {
         ['companion_gender',      nv(d.companionGender, cur.companion_gender),         cur.companion_gender ?? ''],
         ['companion_freebie',     nv(d.companionFreebie,cur.companion_freebie),        cur.companion_freebie ?? ''],
         ['companion_area',        nv(d.companionArea,   cur.companion_area),           cur.companion_area  ?? ''],
+        ['companion_phone',       nv(d.companionPhone,  cur.companion_phone),          cur.companion_phone ?? ''],
+        ['promo',                 nv(d.promo,           cur.promo),                    cur.promo           ?? ''],
         ['remarks',               nv(d.remarks,         cur.remarks),                  cur.remarks         ?? ''],
         ['purchase_details',      nv(d.purchaseDetails, cur.purchase_details),         cur.purchase_details ?? ''],
         ['follow_up_date',        normDate(d.followUpDate !== undefined ? d.followUpDate : cur.follow_up_date), normDate(cur.follow_up_date)],
@@ -919,37 +1013,35 @@ class BookingController {
   }
 
   // ── updateFlags ────────────────────────────────────────────────────────────
-  // PATCH /bookings/:id/flags — toggle the OTS / With-Companion identifier columns
+  // PATCH /bookings/:id/flags — toggle the checkbox identifier columns
   async updateFlags(req, res) {
     try {
       const recordId = req.params.id;
-      const { isOts, isCompanion } = req.body;
+      const FLAG_COLS = {
+        isOts: 'is_ots', isCompanion: 'is_companion',
+        isAdId: 'is_ad_id', isMetaConversion: 'is_meta_conversion',
+      };
+      const incoming = Object.entries(FLAG_COLS).filter(([k]) => req.body?.[k] !== undefined);
+      if (!incoming.length) return res.status(400).json({ error: `Nothing to update: provide ${Object.keys(FLAG_COLS).join(', ')}` });
+
       const { rows: curRows } = await pool.query(
-        `SELECT is_ots, is_companion FROM bookings WHERE record_id = $1 AND record_status != 'DELETED'`,
+        `SELECT ${Object.values(FLAG_COLS).join(', ')} FROM bookings WHERE record_id = $1 AND record_status != 'DELETED'`,
         [recordId]
       );
       if (!curRows.length) return res.status(404).json({ error: 'Booking not found' });
-      const cur = curRows[0];
 
-      const sets = [], vals = [], changes = {};
-      if (isOts !== undefined) {
-        vals.push(isOts === true); sets.push(`is_ots = $${vals.length}`);
-        if ((isOts === true) !== cur.is_ots) changes.is_ots = { from: cur.is_ots, to: isOts === true };
+      const sets = [], vals = [], changes = {}, applied = {};
+      for (const [key, col] of incoming) {
+        const v = req.body[key] === true;
+        vals.push(v); sets.push(`${col} = $${vals.length}`);
+        applied[key] = v;
+        if (v !== curRows[0][col]) changes[col] = { from: curRows[0][col], to: v };
       }
-      if (isCompanion !== undefined) {
-        vals.push(isCompanion === true); sets.push(`is_companion = $${vals.length}`);
-        if ((isCompanion === true) !== cur.is_companion) changes.is_companion = { from: cur.is_companion, to: isCompanion === true };
-      }
-      if (!sets.length) return res.status(400).json({ error: 'Nothing to update: provide isOts and/or isCompanion' });
-
       vals.push(recordId);
-      const { rowCount } = await pool.query(
-        `UPDATE bookings SET ${sets.join(', ')} WHERE record_id = $${vals.length}`, vals
-      );
-      if (!rowCount) return res.status(404).json({ error: 'Booking not found' });
+      await pool.query(`UPDATE bookings SET ${sets.join(', ')} WHERE record_id = $${vals.length}`, vals);
       if (Object.keys(changes).length) await logActivity(recordId, req.user, 'UPDATED', changes);
 
-      res.json({ success: true, recordId, isOts, isCompanion });
+      res.json({ success: true, recordId, ...applied });
     } catch (err) {
       console.error('updateFlags error:', err);
       res.status(500).json({ error: 'Failed to update flags' });
@@ -1568,7 +1660,9 @@ class BookingController {
         SELECT
           COALESCE((SELECT array_agg(DISTINCT branch)         FROM bookings WHERE record_status <> 'DELETED' AND NULLIF(TRIM(branch), '')         IS NOT NULL), '{}') AS branches,
           COALESCE((SELECT array_agg(DISTINCT booking_status) FROM bookings WHERE record_status <> 'DELETED' AND NULLIF(TRIM(booking_status), '') IS NOT NULL), '{}') AS statuses,
-          COALESCE((SELECT array_agg(DISTINCT agent)          FROM bookings WHERE record_status <> 'DELETED' AND NULLIF(TRIM(agent), '')          IS NOT NULL), '{}') AS agents
+          COALESCE((SELECT array_agg(DISTINCT agent)          FROM bookings WHERE record_status <> 'DELETED' AND NULLIF(TRIM(agent), '')          IS NOT NULL), '{}') AS agents,
+          COALESCE((SELECT array_agg(DISTINCT treatment)      FROM bookings WHERE record_status <> 'DELETED' AND NULLIF(TRIM(treatment), '')      IS NOT NULL), '{}') AS treatments,
+          COALESCE((SELECT array_agg(DISTINCT promo)          FROM bookings WHERE record_status <> 'DELETED' AND NULLIF(TRIM(promo), '')          IS NOT NULL), '{}') AS promos
       `);
       const dedupe = (arr) => {
         const seen = new Set(), out = [];
@@ -1584,6 +1678,8 @@ class BookingController {
           branches: dedupe(rows[0].branches),
           statuses: dedupe(rows[0].statuses),
           agents:   dedupe(rows[0].agents),
+          treatments: dedupe(rows[0].treatments),
+          promos:   dedupe(rows[0].promos),
         },
       });
     } catch (err) {
@@ -1596,43 +1692,7 @@ class BookingController {
   // GET /api/bookings/export  — same filters as getOldBookings, returns CSV
   async exportBookings(req, res) {
     try {
-      const search    = (req.query.search    || '').trim();
-      const branch    = (req.query.branch    || '').trim();
-      const status    = (req.query.status    || '').trim();
-      const agent     = (req.query.agent     || '').trim();
-      const gender    = (req.query.gender    || '').trim();
-
-      const createdDateRange    = req.query.createdDateRange;
-      const createdStartDate    = req.query.createdStartDate;
-      const createdEndDate      = req.query.createdEndDate;
-      const appointmentDateRange = req.query.appointmentDateRange;
-      const appointmentStartDate = req.query.appointmentStartDate;
-      const appointmentEndDate   = req.query.appointmentEndDate;
-
-      const conds  = ["record_status != 'DELETED'"];
-      const params = [];
-      let   idx    = 1;
-
-      // Branch / Status / Agent / Gender filters (is + is-not combinable) — shared with getOldBookings
-      idx = pushTextFilters(conds, params, idx, {
-        branch, branchNot: req.query.branchNot,
-        status, statusNot: req.query.statusNot,
-        agent,  agentNot:  req.query.agentNot,
-        gender,
-      });
-      // Booked On (booking_date) + Appointment-date filters — shared with getOldBookings
-      idx = pushBookingDateFilters(conds, params, idx, {
-        createdStartDate, createdEndDate, createdDateRange,
-        appointmentStartDate, appointmentEndDate, appointmentDateRange,
-      });
-      idx = pushAdvancedFilters(conds, params, idx, req.query);
-      if (search) {
-        const q = `%${search.toLowerCase()}%`;
-        conds.push(`(LOWER(COALESCE(first_name,'')) LIKE $${idx} OR LOWER(COALESCE(last_name,'')) LIKE $${idx} OR (LOWER(COALESCE(first_name,'')) || ' ' || LOWER(COALESCE(last_name,''))) LIKE $${idx} OR LOWER(COALESCE(full_name_norm,'')) LIKE $${idx} OR LOWER(COALESCE(email,'')) LIKE $${idx} OR phone LIKE $${idx} OR LOWER(COALESCE(social_media,'')) LIKE $${idx} OR LOWER(COALESCE(agent,'')) LIKE $${idx} OR LOWER(COALESCE(treatment,'')) LIKE $${idx} OR LOWER(COALESCE(branch,'')) LIKE $${idx} OR LOWER(COALESCE(companion_first_name,'')) LIKE $${idx} OR LOWER(COALESCE(companion_last_name,'')) LIKE $${idx} OR (LOWER(COALESCE(companion_first_name,'')) || ' ' || LOWER(COALESCE(companion_last_name,''))) LIKE $${idx} OR LOWER(COALESCE(companion_full_name_norm,'')) LIKE $${idx})`);
-        params.push(q); idx++;
-      }
-
-      const WHERE = `WHERE ${conds.join(' AND ')}`;
+      const { where: WHERE, params } = buildListWhere(req.query);
 
       const { rows } = await pool.query(`
         SELECT record_id, created_at, branch, booking_status, booking_date, booking_time,
@@ -1640,7 +1700,7 @@ class BookingController {
                first_name, last_name, age, gender, phone, email, social_media, treatment, area, freebie,
                total_price, payment_mode, agent, ad_interacted, booking_details, remarks, purchase_details,
                companion_first_name, companion_last_name, companion_age, companion_gender,
-               companion_freebie, companion_treatment, is_ots, is_ad_id, is_companion, is_high_priority, is_meta_conversion,
+               companion_freebie, companion_treatment, companion_phone, promo, is_ots, is_ad_id, is_companion, is_high_priority, is_meta_conversion,
                promo_hunter_status, follow_up_date
         FROM bookings ${WHERE}
         ORDER BY appointment_date DESC NULLS LAST, created_at DESC
@@ -1653,16 +1713,17 @@ class BookingController {
         ['Appointment Time','appointment_time'], ['First Name','first_name'],
         ['Last Name','last_name'], ['Age','age'], ['Gender','gender'],
         ['Phone','phone'], ['Email','email'], ['Social Media','social_media'],
-        ['Treatment','treatment'], ['Area','area'], ['Freebie','freebie'],
+        ['Treatment','treatment'], ['Promo','promo'], ['Area','area'], ['Freebie','freebie'],
         ['Total Price','total_price'], ['Payment Mode','payment_mode'],
         ['Agent','agent'], ['Ad Interacted','ad_interacted'],
         ['Booking Details','booking_details'], ['Remarks','remarks'],
         ['Purchase Details','purchase_details'],
         ['Companion First Name','companion_first_name'],
         ['Companion Last Name','companion_last_name'],
+        ['Companion Number','companion_phone'],
         ['Companion Age','companion_age'], ['Companion Gender','companion_gender'],
         ['Companion Freebie','companion_freebie'], ['Companion Treatment','companion_treatment'],
-        ['OTS','is_ots'], ['Ad ID','is_ad_id'], ['Companion Flag','is_companion'],
+        ['OTS','is_ots'], ['Ad ID Status (incorrect)','is_ad_id'], ['Meta Conversion','is_meta_conversion'], ['Companion Flag','is_companion'],
         ['High Priority','is_high_priority'], ['Promo Hunter Status','promo_hunter_status'],
         ['Follow-up Date','follow_up_date'],
       ];
@@ -1682,8 +1743,7 @@ class BookingController {
       res.setHeader('Content-Disposition', `attachment; filename="bookings-${dateStr}.csv"`);
       res.send('﻿' + csv); // BOM for Excel UTF-8 compatibility
     } catch (err) {
-      console.error('Export bookings error:', err);
-      res.status(500).json({ error: 'Failed to export bookings' });
+      sendError(res, err, 'Export bookings error', 'Failed to export bookings');
     }
   }
 
@@ -1697,8 +1757,8 @@ class BookingController {
       if (!Array.isArray(recordIds) || recordIds.length === 0) {
         return res.status(400).json({ error: 'recordIds must be a non-empty array' });
       }
-      if (recordIds.length > 200) {
-        return res.status(400).json({ error: 'Cannot bulk-update more than 200 bookings at once' });
+      if (recordIds.length > MAX_BULK) {
+        return res.status(400).json({ error: `Cannot bulk-update more than ${MAX_BULK} bookings at once` });
       }
 
       // Agents can only set their own bookings to limited statuses
@@ -1739,11 +1799,10 @@ class BookingController {
         params
       );
 
-      if (rowCount > 0 && recordIds.length <= 200) {
+      if (rowCount > 0) {
         const logChanges = {};
         if (status)        logChanges.booking_status = { to: status };
         if (followUpDate !== undefined) logChanges.follow_up_date = { to: followUpDate || null };
-        const logRows  = recordIds.map((_, i) => `($${i * 4 + 1}, $${i * 4 + 2}, $${i * 4 + 3}, $${i * 4 + 4}, $${i * 4 + 5})`);
         const logParams = recordIds.flatMap(rid => [
           rid,
           req.user?.userId || null,
@@ -1764,95 +1823,118 @@ class BookingController {
     }
   }
 
+  // ── getMatchingIds ─────────────────────────────────────────────────────────
+  // GET /api/bookings/ids — record ids of every booking matching the current
+  // filters (same params as the list), for "select all matching".
+  async getMatchingIds(req, res) {
+    try {
+      const { where, params } = buildListWhere(req.query);
+      const { rows } = await pool.query(
+        `SELECT record_id FROM bookings ${where} ORDER BY appointment_date DESC NULLS LAST, created_at DESC LIMIT ${MAX_BULK + 1}`, params
+      );
+      res.json({ success: true, ids: rows.slice(0, MAX_BULK).map(r => r.record_id), limit: MAX_BULK, truncated: rows.length > MAX_BULK });
+    } catch (err) {
+      sendError(res, err, 'getMatchingIds error', 'Failed to select bookings');
+    }
+  }
+
   // ── bulkEdit ───────────────────────────────────────────────────────────────
   // POST /api/bookings/bulk-edit   Body: { recordIds: [...], fields: { <field>: value } }
-  // Applies the same change to every selected booking (Admin only). Supported
-  // fields mirror the Master Bookings bulk-edit bar (#5 team request).
+  // Applies the same change to every listed booking (Admin only), like editing a
+  // cell on Monday with several rows ticked.
   async bulkEdit(req, res) {
+    if (req.user?.role !== 'Admin') {
+      return res.status(403).json({ error: 'Only admins can bulk-edit bookings' });
+    }
+    const { recordIds, fields } = req.body || {};
+    if (!Array.isArray(recordIds) || recordIds.length === 0) {
+      return res.status(400).json({ error: 'recordIds must be a non-empty array' });
+    }
+    if (recordIds.length > MAX_BULK) {
+      return res.status(400).json({ error: `Cannot bulk-edit more than ${MAX_BULK} bookings at once` });
+    }
+    if (!fields || typeof fields !== 'object') {
+      return res.status(400).json({ error: 'fields must be an object' });
+    }
+
+    const updates = [];  // [column, value]
+    for (const [key, raw] of Object.entries(fields)) {
+      const def = Object.hasOwn(BULK_FIELDS, key) ? BULK_FIELDS[key] : null;
+      if (!def) return res.status(400).json({ error: `${key} cannot be edited in bulk` });
+      if (def.single && recordIds.length > 1) {
+        return res.status(400).json({ error: `${def.label} identifies one customer, so it can only be edited one booking at a time` });
+      }
+      const { error, value } = parseBulkValue(def, raw);
+      if (error) return res.status(400).json({ error: `${def.label}: ${error}` });
+      updates.push([def.col, value]);
+    }
+    if (!updates.length) return res.status(400).json({ error: 'No fields to update' });
+
+    const client = await pool.connect();
     try {
-      if (req.user?.role !== 'Admin') {
-        return res.status(403).json({ error: 'Only admins can bulk-edit bookings' });
-      }
-      const { recordIds, fields } = req.body;
-      if (!Array.isArray(recordIds) || recordIds.length === 0) {
-        return res.status(400).json({ error: 'recordIds must be a non-empty array' });
-      }
-      if (recordIds.length > 200) {
-        return res.status(400).json({ error: 'Cannot bulk-edit more than 200 bookings at once' });
-      }
-      if (!fields || typeof fields !== 'object') {
-        return res.status(400).json({ error: 'fields must be an object' });
-      }
+      await client.query('BEGIN');
+      const cols = updates.map(([c]) => c);
+      const { rows: before } = await client.query(
+        `SELECT record_id, ${cols.map(c => `${c}::text AS ${c}`).join(', ')} FROM bookings
+         WHERE record_id = ANY($1::text[]) AND record_status != 'DELETED' FOR UPDATE`,
+        [recordIds]
+      );
 
-      const TEXT_COLS = {
-        status:      'booking_status',
-        branch:      'branch',
-        agent:       'agent',
-        treatment:   'treatment',
-        paymentMode: 'payment_mode',
-        freebie:     'freebie',
-      };
-      const BOOL_COLS = {
-        isPromoHunter:  'is_promo_hunter',
-        isOts:          'is_ots',
-        isHighPriority: 'is_high_priority',
-        doNotCall:      'do_not_call',
-      };
-
-      const sets = [], params = [], changes = {};
-      let idx = 1;
-      for (const [key, col] of Object.entries(TEXT_COLS)) {
-        if (fields[key] === undefined) continue;
-        const v = String(fields[key]).trim();
-        if (!v && (key === 'status' || key === 'branch')) {
-          return res.status(400).json({ error: `${key} cannot be set to empty` });
-        }
-        sets.push(`${col} = $${idx++}`); params.push(v || null);
-        changes[col] = { to: v || null };
+      const params = updates.map(([, v]) => v);
+      const sets = cols.map((c, i) => `${c} = $${i + 1}`);
+      const status = updates.find(([c]) => c === 'booking_status')?.[1];
+      if (status && status.toLowerCase().includes('cancel')) {
+        sets.push('cancellation_time = COALESCE(cancellation_time, NOW())');
       }
-      for (const [key, col] of Object.entries(BOOL_COLS)) {
-        if (fields[key] === undefined) continue;
-        const v = fields[key] === true;
-        sets.push(`${col} = $${idx++}`); params.push(v);
-        changes[col] = { to: v };
-      }
-      if (fields.followUpDate !== undefined) {
-        sets.push(`follow_up_date = $${idx++}`); params.push(fields.followUpDate || null);
-        changes.follow_up_date = { to: fields.followUpDate || null };
-      }
-      if (!sets.length) return res.status(400).json({ error: 'No fields to update' });
-
-      // Mirror single-edit behavior: stamp cancellation_time when bulk-setting Cancelled
-      if (fields.status && String(fields.status).toLowerCase().includes('cancel')) {
-        sets.push(`cancellation_time = CASE WHEN cancellation_time IS NULL THEN NOW() ELSE cancellation_time END`);
-      }
-      sets.push(`updated_at = NOW()`);
-
-      params.push(recordIds);
-      const { rowCount } = await pool.query(
-        `UPDATE bookings SET ${sets.join(', ')}
-         WHERE record_id = ANY($${idx}::text[]) AND record_status != 'DELETED'`,
+      params.push(before.map(r => r.record_id));
+      const { rows: after } = await client.query(
+        `UPDATE bookings SET ${sets.join(', ')}, updated_at = NOW() WHERE record_id = ANY($${params.length}::text[])
+         RETURNING record_id, first_name, last_name, companion_first_name, companion_last_name, email, phone, social_media,
+                   ${cols.map(c => `${c}::text AS new_${c}`).join(', ')}`,
         params
       );
 
-      if (rowCount > 0) {
-        const logParams = recordIds.flatMap(rid => [
-          rid,
-          req.user?.userId || null,
-          req.user?.name   || req.user?.email || 'System',
-          'BULK_EDIT',
-          JSON.stringify(changes)
-        ]);
-        await pool.query(
-          `INSERT INTO booking_activity_log (booking_id, user_id, user_name, action, changes) VALUES ${recordIds.map((_, i) => `($${i*5+1},$${i*5+2},$${i*5+3},$${i*5+4},$${i*5+5})`).join(',')}`,
-          logParams
-        ).catch(e => console.error('Bulk-edit activity log failed:', e.message));
+      // Keep the matching keys in step when a name/contact cell was edited
+      if (cols.some(c => IDENTITY_COLS.has(c)) && after.length === 1) {
+        const r = after[0];
+        const companion = r.companion_first_name && r.companion_last_name ? normValue(`${r.companion_first_name} ${r.companion_last_name}`) : '';
+        await client.query(
+          `UPDATE bookings SET full_name_norm = $1, companion_full_name_norm = $2, email_norm = $3, phone_norm = $4, social_norm = $5 WHERE record_id = $6`,
+          [normValue(`${r.first_name || ''} ${r.last_name || ''}`), companion, normalizeEmail(r.email),
+           (r.phone || '').replace(/\D/g, ''), normValue(r.social_media), r.record_id]
+        );
       }
 
-      res.json({ success: true, updated: rowCount, message: `${rowCount} booking(s) updated` });
+      // One log entry per booking that really changed, with its own previous value
+      const newById = new Map(after.map(r => [r.record_id, r]));
+      const logs = [];
+      for (const old of before) {
+        const now = newById.get(old.record_id);
+        const changes = {};
+        for (const c of cols) if ((old[c] ?? '') !== (now[`new_${c}`] ?? '')) changes[c] = { from: old[c], to: now[`new_${c}`] };
+        if (Object.keys(changes).length) logs.push([old.record_id, JSON.stringify(changes)]);
+      }
+      if (logs.length) {
+        // A history row that can't be saved must not undo the edit itself
+        await client.query('SAVEPOINT history');
+        await client.query(
+          `INSERT INTO booking_activity_log (booking_id, user_id, user_name, action, changes)
+           SELECT b, $3::uuid, $4, $5, c::jsonb FROM UNNEST($1::text[], $2::text[]) AS t(b, c)`,
+          [logs.map(l => l[0]), logs.map(l => l[1]), req.user?.userId || null,
+           req.user?.name || req.user?.email || 'System', recordIds.length > 1 ? 'BULK_EDIT' : 'UPDATED']
+        ).catch(async (e) => {
+          console.error('Bulk edit history not saved:', e.message);
+          await client.query('ROLLBACK TO SAVEPOINT history');
+        });
+      }
+      await client.query('COMMIT');
+      res.json({ success: true, updated: after.length, changed: logs.length, message: `${after.length} booking(s) updated` });
     } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
       console.error('Bulk edit error:', err);
       res.status(500).json({ error: 'Failed to bulk edit bookings' });
+    } finally {
+      client.release();
     }
   }
 
@@ -1890,8 +1972,15 @@ class BookingController {
         return res.status(400).json({ error: 'Query must be at least 3 characters' });
       }
 
-      const norm   = query.toLowerCase().replace(/\s+/g, ' ').trim();
-      const likePat = `%${norm}%`;
+      const conds  = ["record_status != 'DELETED'", `(
+            TRIM(phone) = $1
+            OR LOWER(TRIM(COALESCE(email,''))) = $2
+            OR LOWER(TRIM(COALESCE(social_media,''))) = $2
+            OR ${FULL_NAME} LIKE $3
+            OR full_name_norm LIKE $3
+          )`];
+      const params = [query, normValue(query), likeValue(query)];
+      pushColumnFilters(conds, params, 4, req.query.cf);
 
       const { rows } = await pool.query(`
         SELECT record_id, created_at, branch, booking_status, appointment_date, appointment_time,
@@ -1901,17 +1990,10 @@ class BookingController {
                promo_hunter_status, match_reason, is_ots, is_high_priority, is_meta_conversion, is_promo_hunter,
                do_not_call, is_rescheduled, follow_up_date
         FROM bookings
-        WHERE record_status != 'DELETED'
-          AND (
-            phone = $1
-            OR LOWER(COALESCE(email,'')) = $2
-            OR LOWER(COALESCE(social_media,'')) = $2
-            OR (LOWER(COALESCE(first_name,'')) || ' ' || LOWER(COALESCE(last_name,''))) LIKE $3
-            OR full_name_norm LIKE $3
-          )
+        WHERE ${conds.join(' AND ')}
         ORDER BY appointment_date DESC NULLS LAST, created_at DESC
         LIMIT 500
-      `, [query, norm, likePat]);
+      `, params);
 
       if (!rows.length) {
         return res.json({ success: true, customer: null, bookings: [] });
@@ -1964,8 +2046,7 @@ class BookingController {
 
       res.json({ success: true, customer: summary, bookings: bookingList });
     } catch (err) {
-      console.error('Customer history error:', err);
-      res.status(500).json({ error: 'Failed to fetch customer history' });
+      sendError(res, err, 'Customer history error', 'Failed to fetch customer history');
     }
   }
 
@@ -2000,6 +2081,7 @@ class BookingController {
         conds.push(`branch = $2`);
         params.push(branch);
       }
+      pushColumnFilters(conds, params, params.length + 1, req.query.cf);
 
       const { rows } = await pool.query(`
         SELECT
@@ -2036,8 +2118,7 @@ class BookingController {
 
       res.json({ success: true, date, bookings });
     } catch (err) {
-      console.error('Kanban error:', err);
-      res.status(500).json({ error: 'Failed to load kanban data' });
+      sendError(res, err, 'Kanban error', 'Failed to load kanban data');
     }
   }
 }
@@ -2046,9 +2127,9 @@ class BookingController {
 
 async function checkPromoHunter(firstName, lastName, email, phone, socialMedia, companionFirstName, companionLastName) {
   try {
-    const fullName        = `${firstName} ${lastName}`.toLowerCase().trim();
+    const fullName        = normValue(`${firstName} ${lastName}`);
     const companionFull   = companionFirstName && companionLastName
-      ? `${companionFirstName} ${companionLastName}`.toLowerCase().trim() : '';
+      ? normValue(`${companionFirstName} ${companionLastName}`) : '';
     const emailNorm       = normalizeEmail(email);
     const phoneNorm       = (phone       || '').replace(/\D/g, '');
     const socialNorm      = (socialMedia || '').toLowerCase().trim();
@@ -2260,6 +2341,7 @@ function mapDrilldown(r) {
     age:        r.age ?? null,
     branch:     r.branch     || '',
     date:       r.appointment_date ? new Date(r.appointment_date).toISOString().split('T')[0] : '',
+    time:       r.appointment_time || '',
     treatment:  r.treatment  || '',
     totalPrice: parseFloat(r.total_price) || 0,
     status:     r.booking_status || '',

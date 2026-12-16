@@ -1,10 +1,21 @@
 'use strict';
 const pool = require('../db/pool');
+const { pushColumnFilters, FilterError } = require('../services/bookingFilters.service');
+
+const sendError = (res, err, label, message) => {
+  if (err instanceof FilterError) return res.status(400).json({ error: err.message });
+  console.error(`${label}:`, err);
+  return res.status(500).json({ error: message });
+};
 
 const COMPLETED_IN = `LOWER(booking_status) IN ('arrived not potential','arrived & bought','comeback & bought')`;
 // An "arrival" = arrived status AND both validations Approved (Pending/Rejected excluded)
 // AND not flagged under Cancel Validation (those never count toward arrivals/arrival rate).
 const ARRIVAL_IN   = `(LOWER(booking_status) IN ('arrived not potential','arrived & bought') AND COALESCE(underage_status,'Approved') = 'Approved' AND COALESCE(db_status,'Approved') = 'Approved' AND NOT COALESCE(cancel_validation, false))`;
+// Bookings credited to an agent: both validations Approved and not ticked under
+// Cancel Validation. Shared by the totals and their drill-down lists.
+const COUNTED_FOR_AGENT = `COALESCE(underage_status,'Approved') = 'Approved' AND COALESCE(db_status,'Approved') = 'Approved' AND NOT COALESCE(cancel_validation, false)`;
+const SKIP_AGENTS = `agent IS NOT NULL AND TRIM(LOWER(agent)) NOT IN ('unknown','no data','n/a','-','','none','unassigned')`;
 const SALE_STATUSES = new Set(['arrived & bought','comeback & bought','arrived not potential']);
 const ARRIVAL_STATUSES = new Set(['arrived not potential','arrived & bought']);
 
@@ -23,82 +34,73 @@ const SQL_PAYMENT_MODE = `
 const SQL_TREATMENT = `UPPER(TRIM(treatment))`;
 const SQL_AGENT     = `UPPER(TRIM(agent))`;
 
-// ── WHERE clause builder ─────────────────────────────────────────────────────
-// Returns { conditions: string[], params: any[] } with record_status guard included.
-function buildFilter(branch, range, startDate, endDate) {
-  const c = ["record_status != 'DELETED'"];
-  const p = [];
-  let i   = 1;
+// One person = one phone number (last 10 digits, so 0917… and 63917… match), else email,
+// else name. Read from the raw columns: the *_norm ones are blank on many imported bookings.
+const SQL_PHONE_DIGITS = `REGEXP_REPLACE(COALESCE(phone,''), '\\D', '', 'g')`;
+const SQL_NAME_KEY     = `LOWER(REGEXP_REPLACE(TRIM(CONCAT(first_name,' ',last_name)), '\\s+', ' ', 'g'))`;
+const SQL_CUSTOMER = `
+  CASE WHEN LENGTH(${SQL_PHONE_DIGITS}) >= 10 THEN 'p' || RIGHT(${SQL_PHONE_DIGITS}, 10)
+       WHEN email LIKE '%@%'                  THEN 'e' || LOWER(TRIM(email))
+       WHEN ${SQL_NAME_KEY} <> ''             THEN 'n' || ${SQL_NAME_KEY}
+       ELSE 'r' || record_id END`;
 
-  if (branch && branch !== 'All') {
-    c.push(`branch = $${i++}`);
-    p.push(branch);
+// Where a booking came from, read from "Ad Interacted". Agents type a Meta ad id (14–18
+// digits, sometimes followed by the campaign name), CHAT, BACKTRACK, NO AD ID, and so on.
+const SQL_AD_TEXT = `UPPER(REGEXP_REPLACE(COALESCE(ad_interacted,''), '\\s', '', 'g'))`;
+const SQL_AD_ID   = `SUBSTRING(${SQL_AD_TEXT} FROM '^([0-9]{14,18})(?![0-9])')`;
+const SQL_AD_SOURCE = `
+  CASE WHEN ${SQL_AD_ID} IS NOT NULL                          THEN 'ad'
+       WHEN ${SQL_AD_TEXT} ~ '^(CHAT|MESSAGE|SMS|COMMENT)'    THEN 'chat'
+       WHEN ${SQL_AD_TEXT} LIKE 'BACKTRACK%'                  THEN 'backtrack'
+       WHEN ${SQL_AD_TEXT} ~ '^(CALL|PHONE|WALK)'             THEN 'direct'
+       ELSE 'none' END`;
+const AD_SOURCES = [['ad', 'Meta ads'], ['chat', 'Chat'], ['backtrack', 'Backtrack'], ['direct', 'Call / walk-in'], ['none', 'No ad recorded']];
+
+// ── Analytics period ─────────────────────────────────────────────────────────
+const RANGE_DAYS = { today: 1, week: 7, month: 30, quarter: 90, year: 365 };
+const DAY_MS = 86400000;
+const isDay  = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v || '') && !isNaN(Date.parse(v));
+const addDays = (day, n) => new Date(Date.parse(day) + n * DAY_MS).toISOString().slice(0, 10);
+
+// Presets run up to and including today (Manila), so bookings still to come don't count
+// against arrivals. `prevFrom`/`prevTo` is the same number of days immediately before.
+function analyticsPeriod(range, startDate, endDate) {
+  let from, to;
+  if (startDate || endDate) {
+    if (!isDay(startDate) || !isDay(endDate) || startDate > endDate) throw new FilterError('Invalid date range');
+    from = startDate; to = endDate;
+  } else {
+    to   = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' });
+    from = addDays(to, 1 - (RANGE_DAYS[range] || RANGE_DAYS.year));
   }
+  const days = Math.round((Date.parse(to) - Date.parse(from)) / DAY_MS) + 1;
+  return { from, to, days, prevFrom: addDays(from, -days), prevTo: addDays(from, -1) };
+}
 
-  if (startDate && endDate) {
-    c.push(`appointment_date >= $${i++}::date AND appointment_date <= $${i++}::date`);
-    p.push(startDate, endDate);
-  } else if (range && range !== 'year') {
-    const dMap = { today: 0, week: 7, month: 30, quarter: 90 };
-    if (range === 'today') {
-      c.push("appointment_date = (NOW() AT TIME ZONE 'Asia/Manila')::date");
-    } else if (dMap[range]) {
-      c.push(`appointment_date >= (NOW() AT TIME ZONE 'Asia/Manila')::date - INTERVAL '${dMap[range]} days'`);
-    }
-  }
-
-  return { conds: c, params: p };
+function buildFilter(from, to, branch, cf) {
+  const conds  = ["record_status != 'DELETED'", 'appointment_date >= $1::date AND appointment_date <= $2::date'];
+  const params = [from, to];
+  const branches = String(branch || '').split(',').map(b => b.trim()).filter(b => b && b !== 'All');
+  if (branches.length) { params.push(branches); conds.push(`branch = ANY($${params.length}::text[])`); }
+  pushColumnFilters(conds, params, params.length + 1, cf);
+  return { conds, params };
 }
 
 function w(conds) { return `WHERE ${conds.join(' AND ')}`; }
-
-// Builds WHERE for the period immediately before the current filter window
-function buildPrevFilter(branch, range, startDate, endDate) {
-  const c = ["record_status != 'DELETED'"];
-  const p = [];
-  let i = 1;
-  if (branch && branch !== 'All') { c.push(`branch = $${i++}`); p.push(branch); }
-  if (startDate && endDate) {
-    const ms   = new Date(endDate) - new Date(startDate) + 86400000;
-    const pEnd = new Date(new Date(startDate) - 86400000);
-    const pSt  = new Date(pEnd - ms + 86400000);
-    c.push(`appointment_date >= $${i++}::date AND appointment_date <= $${i++}::date`);
-    p.push(pSt.toISOString().split('T')[0], pEnd.toISOString().split('T')[0]);
-  } else {
-    const d = { today: 1, week: 7, month: 30, quarter: 90 }[range] || 0;
-    if (!d) { c.push('1=0'); return { conds: c, params: p }; } // year: no meaningful prev
-    if (d === 1) c.push("appointment_date = (NOW() AT TIME ZONE 'Asia/Manila')::date - 1");
-    else c.push(`appointment_date >= (NOW() AT TIME ZONE 'Asia/Manila')::date - INTERVAL '${d * 2} days' AND appointment_date < (NOW() AT TIME ZONE 'Asia/Manila')::date - INTERVAL '${d} days'`);
-  }
-  return { conds: c, params: p };
-}
-
-function rangeDays(range, startDate, endDate) {
-  if (startDate && endDate) return Math.max(1, Math.round((new Date(endDate) - new Date(startDate)) / 86400000) + 1);
-  return { today: 1, week: 7, month: 30, quarter: 90, year: 365 }[range] || 365;
-}
 
 // ── getAnalytics ─────────────────────────────────────────────────────────────
 
 async function getAnalytics(req, res) {
   try {
-    const branch    = req.query.branch    || 'All';
-    const range     = req.query.range     || 'year';
-    const startDate = req.query.startDate;
-    const endDate   = req.query.endDate;
+    const { branch, cf, startDate, endDate } = req.query;
+    const range  = req.query.range || 'year';
+    const period = analyticsPeriod(range, startDate, endDate);
 
-    const { conds, params: P } = buildFilter(branch, range, startDate, endDate);
+    const { conds, params: P } = buildFilter(period.from, period.to, branch, cf);
     const WHERE = w(conds);
 
-    // Append extra condition to params, returns new params array
-    const pWith = (...extra) => [...P, ...extra];
-
-    // For branch perf we always query all branches
-    const { conds: bConds, params: bP } = buildFilter('All', range, startDate, endDate);
-    const bWHERE = w(bConds);
-
-    // Previous period for delta comparison
-    const { conds: pvConds, params: pvP } = buildPrevFilter(branch, range, startDate, endDate);
+    // Same filters, previous period, for the comparisons
+    const { conds: pvConds, params: pvP } = buildFilter(period.prevFrom, period.prevTo, branch, cf);
     const pvWHERE = w(pvConds);
 
     const [
@@ -110,11 +112,14 @@ async function getAnalytics(req, res) {
       { rows: agRows },
       { rows: gnRows },
       { rows: agAgeRows },
-      { rows: soRows },
+      { rows: adRows },
       { rows: tmRows },
       { rows: pvRows },
       { rows: fnRows },
-      { rows: dwRows }
+      { rows: dwRows },
+      { rows: cuRows },
+      { rows: trRevRows },
+      { rows: cbRows }
     ] = await Promise.all([
       // 1. Overview: status breakdown + revenue (completed) + unique customers
       pool.query(`
@@ -123,15 +128,15 @@ async function getAnalytics(req, res) {
         FROM bookings ${WHERE}
         GROUP BY LOWER(booking_status)`, P),
 
-      // 2. Branch performance (all branches, same date/filter)
+      // 2. Branch performance
       pool.query(`
         SELECT branch,
                COUNT(*) AS total_bookings,
                COUNT(*) FILTER (WHERE ${COMPLETED_IN}) AS completed,
                COUNT(*) FILTER (WHERE ${ARRIVAL_IN})   AS arrivals,
                SUM(CASE WHEN ${COMPLETED_IN} THEN total_price ELSE 0 END) AS revenue
-        FROM bookings ${bWHERE}
-        GROUP BY branch`, bP),
+        FROM bookings ${WHERE}
+        GROUP BY branch`, P),
 
       // 3. Treatment analysis (completed bookings only) — normalized to UPPER so case variants merge
       pool.query(`
@@ -152,17 +157,21 @@ async function getAnalytics(req, res) {
           SUM(CASE WHEN total_price > 1000 AND total_price <= 2000   THEN 1 ELSE 0 END) AS r1001_2000,
           SUM(CASE WHEN total_price > 2000 AND total_price <= 3000   THEN 1 ELSE 0 END) AS r2001_3000,
           SUM(CASE WHEN total_price > 3000 AND total_price <= 5000   THEN 1 ELSE 0 END) AS r3001_5000,
-          SUM(CASE WHEN total_price > 5000                           THEN 1 ELSE 0 END) AS r5000plus
+          SUM(CASE WHEN total_price > 5000  AND total_price <= 10000 THEN 1 ELSE 0 END) AS r5001_10000,
+          SUM(CASE WHEN total_price > 10000 AND total_price <= 20000 THEN 1 ELSE 0 END) AS r10001_20000,
+          SUM(CASE WHEN total_price > 20000 AND total_price <= 50000 THEN 1 ELSE 0 END) AS r20001_50000,
+          SUM(CASE WHEN total_price > 50000                          THEN 1 ELSE 0 END) AS r50000plus
         FROM bookings ${WHERE} AND ${COMPLETED_IN}`, P),
 
-      // 6. Agent performance — normalized to UPPER so "Raiza" and "RAIZA" merge
+      // 6. Agent performance — normalized to UPPER so "Raiza" and "RAIZA" merge.
+      //    Same counting rule as the Agent Performance page
       pool.query(`
         SELECT ${SQL_AGENT} AS agent,
                COUNT(*) AS total_bookings,
                COUNT(*) FILTER (WHERE ${COMPLETED_IN}) AS completed,
                COUNT(*) FILTER (WHERE ${ARRIVAL_IN})   AS arrivals,
                SUM(CASE WHEN ${COMPLETED_IN} THEN total_price ELSE 0 END) AS revenue
-        FROM bookings ${WHERE}
+        FROM bookings ${WHERE} AND ${COUNTED_FOR_AGENT} AND ${SKIP_AGENTS}
         GROUP BY 1 ORDER BY revenue DESC`, P),
 
       // 7. Gender distribution — normalized so "FEMALE" and "Female" merge
@@ -180,14 +189,19 @@ async function getAnalytics(req, res) {
           SUM(CASE WHEN age >= 56             THEN 1 ELSE 0 END) AS g56plus
         FROM bookings ${WHERE}`, P),
 
-      // 9. Social media / marketing channels
+      // 9. Booking sources, with one row per Meta ad
       pool.query(`
-        SELECT social_media AS channel,
-               COUNT(*) AS bookings,
-               COUNT(*) FILTER (WHERE ${COMPLETED_IN}) AS completed,
-               SUM(CASE WHEN ${COMPLETED_IN} THEN total_price ELSE 0 END) AS revenue
+        SELECT ${SQL_AD_SOURCE} AS source, ${SQL_AD_ID} AS ad_id,
+               COUNT(*)::int AS bookings,
+               COUNT(*) FILTER (WHERE ${ARRIVAL_IN})::int AS arrived,
+               COUNT(*) FILTER (WHERE ${ARRIVAL_IN} AND LOWER(booking_status) = 'arrived & bought')::int AS bought,
+               COALESCE(SUM(total_price) FILTER (WHERE ${COMPLETED_IN}), 0)::float AS revenue,
+               COUNT(*) FILTER (WHERE LOWER(booking_status) = 'comeback & bought')::int AS comebacks,
+               COALESCE(SUM(total_price) FILTER (WHERE LOWER(booking_status) = 'comeback & bought'), 0)::float AS comeback_revenue,
+               MODE() WITHIN GROUP (ORDER BY branch) AS top_branch,
+               MODE() WITHIN GROUP (ORDER BY ${SQL_TREATMENT}) AS top_treatment
         FROM bookings ${WHERE}
-        GROUP BY social_media ORDER BY bookings DESC`, P),
+        GROUP BY 1, 2`, P),
 
       // 10. Time series (monthly for year/quarter; daily otherwise)
       // appointment_date IS NOT NULL guard prevents null x-axis labels (ApexCharts crashes on null.toString())
@@ -195,13 +209,15 @@ async function getAnalytics(req, res) {
         ? pool.query(`
             SELECT TO_CHAR(appointment_date,'YYYY-MM') AS period,
                    TO_CHAR(MIN(appointment_date),'Mon YYYY') AS label,
-                   COUNT(*) AS cnt, SUM(total_price) AS revenue
+                   COUNT(*) AS cnt,
+                   SUM(CASE WHEN ${COMPLETED_IN} THEN total_price ELSE 0 END) AS revenue
             FROM bookings ${WHERE} AND appointment_date IS NOT NULL
             GROUP BY TO_CHAR(appointment_date,'YYYY-MM') ORDER BY period`, P)
         : pool.query(`
             SELECT appointment_date::text AS period,
                    TO_CHAR(appointment_date,'DD Mon') AS label,
-                   COUNT(*) AS cnt, SUM(total_price) AS revenue
+                   COUNT(*) AS cnt,
+                   SUM(CASE WHEN ${COMPLETED_IN} THEN total_price ELSE 0 END) AS revenue
             FROM bookings ${WHERE} AND appointment_date IS NOT NULL
             GROUP BY appointment_date ORDER BY appointment_date`, P),
 
@@ -217,7 +233,8 @@ async function getAnalytics(req, res) {
         SELECT COUNT(*) AS total_bookings,
                COUNT(*) FILTER (WHERE LOWER(booking_status) = 'scheduled') AS scheduled,
                COUNT(*) FILTER (WHERE ${ARRIVAL_IN}) AS arrived,
-               COUNT(*) FILTER (WHERE LOWER(booking_status) IN ('arrived & bought','comeback & bought')) AS bought,
+               COUNT(*) FILTER (WHERE ${ARRIVAL_IN} AND LOWER(booking_status) = 'arrived & bought') AS bought,
+               COUNT(*) FILTER (WHERE LOWER(booking_status) = 'comeback & bought') AS comeback,
                COUNT(*) FILTER (WHERE LOWER(booking_status) LIKE '%cancel%') AS cancelled,
                COUNT(*) FILTER (WHERE is_promo_hunter) AS promo_hunters
         FROM bookings ${WHERE}`, P),
@@ -229,7 +246,39 @@ async function getAnalytics(req, res) {
                COUNT(*) FILTER (WHERE ${ARRIVAL_IN}) AS arrived
         FROM bookings ${WHERE}
         GROUP BY EXTRACT(DOW FROM appointment_date)
-        ORDER BY dow`, P)
+        ORDER BY dow`, P),
+
+      // 14. Customers, and those with more than one booking in the period
+      pool.query(`
+        SELECT COUNT(*) AS customers, COUNT(*) FILTER (WHERE n > 1) AS repeaters
+        FROM (SELECT COUNT(*) AS n FROM bookings ${WHERE} GROUP BY ${SQL_CUSTOMER}) c`, P),
+
+      // 15. Top treatments by revenue (a pricey treatment can be missing from the top by count)
+      pool.query(`
+        SELECT ${SQL_TREATMENT} AS treatment, COUNT(*) AS cnt, SUM(total_price) AS revenue
+        FROM bookings ${WHERE} AND ${COMPLETED_IN}
+        GROUP BY 1 ORDER BY revenue DESC NULLS LAST LIMIT 10`, P),
+
+      // 16. Comeback sales with no ad recorded, matched by phone to the customer's first ad
+      //     booking. That booking can be from any date or branch, so the page filters apply
+      //     to the sale only. MATERIALIZED keeps the phone clean-up to once per row: without
+      //     it the planner repeats it for every pair and the query takes most of a minute.
+      pool.query(`
+        WITH c AS MATERIALIZED (
+          SELECT record_id, appointment_date AS day, COALESCE(total_price, 0)::float AS price,
+                 RIGHT(${SQL_PHONE_DIGITS}, 10) AS phone10
+          FROM bookings ${WHERE} AND LOWER(booking_status) = 'comeback & bought'
+            AND ${SQL_AD_SOURCE} = 'none' AND LENGTH(${SQL_PHONE_DIGITS}) >= 10
+        ), a AS MATERIALIZED (
+          SELECT record_id, appointment_date AS day, created_at, branch, ${SQL_TREATMENT} AS treatment,
+                 ${SQL_AD_ID} AS ad_id, RIGHT(${SQL_PHONE_DIGITS}, 10) AS phone10
+          FROM bookings
+          WHERE record_status != 'DELETED' AND ${SQL_AD_ID} IS NOT NULL
+            AND LENGTH(${SQL_PHONE_DIGITS}) >= 10
+        )
+        SELECT DISTINCT ON (c.record_id) c.price, a.ad_id, a.branch, a.treatment
+        FROM c JOIN a ON a.phone10 = c.phone10 AND a.day < c.day
+        ORDER BY c.record_id, a.day, a.created_at, a.record_id`, P)
     ]);
 
     // ── assemble overview ──
@@ -244,17 +293,11 @@ async function getAnalytics(req, res) {
         completedBookings += n;
       }
     }
-    // Unique customers via separate lightweight query
-    const { rows: uniqRows } = await pool.query(
-      `SELECT COUNT(DISTINCT LOWER(email)) AS uniq FROM bookings ${WHERE} AND (email IS NOT NULL AND email != '')`, P
-    );
-    const uniqueCustomers = parseInt(uniqRows[0]?.uniq || 0);
-    const repeatRate = totalBookings > 0
-      ? parseFloat(((totalBookings - uniqueCustomers) / totalBookings * 100).toFixed(1)) : 0;
+    const uniqueCustomers = parseInt(cuRows[0]?.customers || 0);
+    const repeatRate = uniqueCustomers > 0 ? +(cuRows[0].repeaters / uniqueCustomers * 100).toFixed(1) : 0;
 
     // ── branch performance ──
-    const rd = rangeDays(range, startDate, endDate);
-    const rW = Math.max(1, rd / 7), rM = Math.max(1, rd / 30);
+    const rW = Math.max(1, period.days / 7), rM = Math.max(1, period.days / 30);
     const branchPerformance = brRows.map(r => {
       const tot = parseInt(r.total_bookings), comp = parseInt(r.completed);
       const arr = parseInt(r.arrivals),       rev  = parseFloat(r.revenue);
@@ -267,20 +310,25 @@ async function getAnalytics(req, res) {
     }).sort((a, b) => b.revenue - a.revenue);
 
     // ── treatment ──
-    const treatmentAnalysis = trRows.map(r => {
-      const cnt = parseInt(r.cnt), rev = parseFloat(r.revenue);
+    const toTreatment = r => {
+      const cnt = parseInt(r.cnt), rev = parseFloat(r.revenue) || 0;
       return { name: r.treatment || 'Unknown', count: cnt, revenue: +rev.toFixed(2), avgPrice: cnt > 0 ? +(rev / cnt).toFixed(2) : 0 };
-    });
+    };
+    const treatmentAnalysis  = trRows.map(toTreatment);
+    const treatmentByRevenue = trRevRows.map(toTreatment);
 
     // ── revenue analysis ──
     const byPaymentMode = pyRows.map(r => ({ mode: r.payment_mode || 'Unknown', revenue: +parseFloat(r.revenue).toFixed(2) }));
     const pr = prRows[0] || {};
     const byPriceRange = [
-      { range: '0-1000',    count: parseInt(pr.r0_1000    || 0) },
-      { range: '1001-2000', count: parseInt(pr.r1001_2000 || 0) },
-      { range: '2001-3000', count: parseInt(pr.r2001_3000 || 0) },
-      { range: '3001-5000', count: parseInt(pr.r3001_5000 || 0) },
-      { range: '5000+',     count: parseInt(pr.r5000plus  || 0) }
+      { range: '0–1,000',       count: parseInt(pr.r0_1000      || 0) },
+      { range: '1,001–2,000',   count: parseInt(pr.r1001_2000   || 0) },
+      { range: '2,001–3,000',   count: parseInt(pr.r2001_3000   || 0) },
+      { range: '3,001–5,000',   count: parseInt(pr.r3001_5000   || 0) },
+      { range: '5,001–10,000',  count: parseInt(pr.r5001_10000  || 0) },
+      { range: '10,001–20,000', count: parseInt(pr.r10001_20000 || 0) },
+      { range: '20,001–50,000', count: parseInt(pr.r20001_50000 || 0) },
+      { range: '50,000+',       count: parseInt(pr.r50000plus   || 0) }
     ];
 
     // ── agent performance ──
@@ -306,16 +354,44 @@ async function getAnalytics(req, res) {
       { ageGroup: '56+',   count: parseInt(aRow.g56plus || 0) }
     ];
 
-    // ── marketing channels ──
-    const marketingChannels = soRows.map(r => {
-      const b = parseInt(r.bookings), c = parseInt(r.completed), rev = parseFloat(r.revenue);
-      return {
-        channel: r.channel || 'Unknown', bookings: b, completedBookings: c,
-        revenue: +rev.toFixed(2),
-        conversionRate: b > 0 ? +(c / b * 100).toFixed(1) : 0,
-        avgRevenuePerBooking: c > 0 ? +(rev / c).toFixed(2) : 0
-      };
-    });
+    // ── booking sources and ads ──
+    const AD_METRICS = ['bookings', 'arrived', 'bought', 'revenue'];
+    const adsById = new Map(adRows.filter(r => r.source === 'ad').map(r => [r.ad_id, {
+      adId: r.ad_id, bookings: r.bookings, arrived: r.arrived, bought: r.bought, revenue: r.revenue,
+      comebacks: r.comebacks, topBranch: r.top_branch, topTreatment: r.top_treatment
+    }]));
+    // Credit matched comeback sales to the ad. Its own bookings may all be before this period.
+    for (const c of cbRows) {
+      if (!adsById.has(c.ad_id)) {
+        adsById.set(c.ad_id, { adId: c.ad_id, bookings: 0, arrived: 0, bought: 0, revenue: 0, comebacks: 0, topBranch: c.branch, topTreatment: c.treatment });
+      }
+      const ad = adsById.get(c.ad_id);
+      ad.revenue += c.price;
+      ad.comebacks += 1;
+    }
+    const allAds = [...adsById.values()].map(ad => ({ ...ad, revenue: +ad.revenue.toFixed(2) }));
+    // Only the ads that can appear in a top 10, whichever measure is picked
+    const topAds = new Set(AD_METRICS.flatMap(m => [...allAds].sort((a, b) => b[m] - a[m]).slice(0, 10)));
+    const total = (list, k) => +list.reduce((sum, r) => sum + r[k], 0).toFixed(2);
+    const noAd = adRows.filter(r => r.source !== 'ad');
+    const credited = { count: cbRows.length, revenue: total(cbRows, 'price') };
+    // Only the money moves between sources; each booking stays under the source recorded on it
+    const moved = { ad: credited.revenue, none: -credited.revenue };
+    const adResults = {
+      sources: AD_SOURCES.map(([key, label]) => {
+        const list = adRows.filter(r => r.source === key);
+        const src = { key, label, ...Object.fromEntries(AD_METRICS.map(m => [m, total(list, m)])) };
+        src.revenue = +(src.revenue + (moved[key] || 0)).toFixed(2);
+        return src;
+      }).filter(src => src.bookings > 0 || src.revenue > 0),
+      ads: [...topAds],
+      totalAds: allAds.length,
+      comebackCredited: credited,
+      comebackNoAd: {
+        count: total(noAd, 'comebacks') - credited.count,
+        revenue: +(total(noAd, 'comeback_revenue') - credited.revenue).toFixed(2)
+      }
+    };
 
     // ── time series ──
     const byMonth = tmRows
@@ -339,6 +415,7 @@ async function getAnalytics(req, res) {
       scheduled:     parseInt(fnRow.scheduled      || 0),
       arrived:       parseInt(fnRow.arrived        || 0),
       bought:        parseInt(fnRow.bought         || 0),
+      comeback:      parseInt(fnRow.comeback       || 0),
       cancelled:     parseInt(fnRow.cancelled      || 0),
       promoHunters:  parseInt(fnRow.promo_hunters  || 0)
     };
@@ -364,7 +441,7 @@ async function getAnalytics(req, res) {
       insights.push({ type: parseFloat(arrRate) >= 55 ? 'positive' : 'warning',
         text: `${arrRate}% arrival rate · ${convRate}% of arrivals converted to sales` });
     }
-    if (branch === 'All' && branchPerformance.length > 0) {
+    if (branchPerformance.length > 1) {
       const best = branchPerformance[0];
       insights.push({ type: 'positive',
         text: `Top branch: ${best.name} — ₱${best.revenue.toLocaleString('en-PH')} revenue, ${best.arrivalRate}% arrival rate` });
@@ -378,27 +455,24 @@ async function getAnalytics(req, res) {
       insights.push({ type: 'info',
         text: `Busiest day: ${peak.day} with ${peak.total} bookings` });
     }
-    if (marketingChannels.length > 0) {
-      const top = [...marketingChannels].filter(c => c.bookings >= 5).sort((a, b) => b.conversionRate - a.conversionRate)[0];
-      if (top) insights.push({ type: 'positive',
-        text: `Best channel: "${top.channel}" at ${top.conversionRate}% conversion rate` });
-    }
-
     res.json({
       success: true,
       data: {
-        branch,
+        branch: branch || 'All',
         range: startDate && endDate ? `${startDate} to ${endDate}` : range,
+        period,
         overview: { totalBookings, completedBookings, totalRevenue: +completedRevenue.toFixed(2),
           avgBookingValue: completedBookings > 0 ? +(completedRevenue / completedBookings).toFixed(2) : 0,
           uniqueCustomers, repeatCustomerRate: repeatRate, statusBreakdown },
-        branchPerformance: branch === 'All' ? branchPerformance : [],
+        branchPerformance,
         treatmentAnalysis,
+        treatmentByRevenue,
         revenueAnalysis: { byPaymentMode, byPriceRange },
         agentPerformance,
         demographicAnalysis: { byGender, byAgeGroup },
         timeSeriesData: { byMonth },
-        marketingChannels,
+        adResults,
+        marketingChannels: [], // pages loaded before this release still read it
         previousOverview,
         funnelData,
         dayOfWeekData,
@@ -406,8 +480,7 @@ async function getAnalytics(req, res) {
       }
     });
   } catch (err) {
-    console.error('Analytics error:', err);
-    res.status(500).json({ error: 'Failed to fetch analytics' });
+    sendError(res, err, 'Analytics error', 'Failed to fetch analytics');
   }
 }
 
@@ -419,17 +492,15 @@ async function getAgentPerformance(req, res) {
     const startDate = req.query.startDate;
     const endDate   = req.query.endDate;
 
-    const SKIP_AGENTS = `agent IS NOT NULL AND TRIM(LOWER(agent)) NOT IN ('unknown','no data','n/a','-','','none','unassigned')`;
-    const VAL_FILTER  = `COALESCE(underage_status,'Approved') = 'Approved' AND COALESCE(db_status,'Approved') = 'Approved'`;
-
-    let WHERE, params;
+    const conds = ["record_status != 'DELETED'", COUNTED_FOR_AGENT, SKIP_AGENTS], params = [];
     if (startDate && endDate) {
-      WHERE  = `WHERE record_status != 'DELETED' AND ${VAL_FILTER} AND appointment_date >= $1::date AND appointment_date <= $2::date AND ${SKIP_AGENTS}`;
-      params = [startDate, endDate];
+      conds.push('appointment_date >= $1::date AND appointment_date <= $2::date');
+      params.push(startDate, endDate);
     } else {
-      WHERE  = `WHERE record_status != 'DELETED' AND ${VAL_FILTER} AND appointment_date >= (NOW() AT TIME ZONE 'Asia/Manila')::date - INTERVAL '${days} days' AND ${SKIP_AGENTS}`;
-      params = [];
+      conds.push(`appointment_date >= (NOW() AT TIME ZONE 'Asia/Manila')::date - INTERVAL '${days} days'`);
     }
+    pushColumnFilters(conds, params, params.length + 1, req.query.cf);
+    const WHERE = `WHERE ${conds.join(' AND ')}`;
 
     const { rows } = await pool.query(`
       SELECT
@@ -506,8 +577,7 @@ async function getAgentPerformance(req, res) {
 
     res.json({ success: true, data: { summary, agents, dateRange } });
   } catch (err) {
-    console.error('Agent performance error:', err);
-    res.status(500).json({ error: 'Failed to fetch agent performance data' });
+    sendError(res, err, 'Agent performance error', 'Failed to fetch agent performance data');
   }
 }
 
@@ -533,6 +603,7 @@ async function getAdPerformance(req, res) {
       conds.push(`appointment_date >= (NOW() AT TIME ZONE 'Asia/Manila')::date - INTERVAL '${days} days'`);
     }
 
+    pushColumnFilters(conds, params, i, req.query.cf);
     const WHERE = `WHERE ${conds.join(' AND ')}`;
 
     const { rows } = await pool.query(`
@@ -579,8 +650,7 @@ async function getAdPerformance(req, res) {
 
     res.json({ success: true, data: { summary, ads } });
   } catch (err) {
-    console.error('Ad performance error:', err);
-    res.status(500).json({ error: 'Failed to fetch ad performance data' });
+    sendError(res, err, 'Ad performance error', 'Failed to fetch ad performance data');
   }
 }
 
@@ -619,19 +689,16 @@ async function getSalesReport(req, res) {
     const prevStart = new Date(prevEnd.getTime() - rdMs);
     const midpoint  = new Date(startDate.getTime() + Math.floor(rdMs / 2));
 
-    const branchCond = selBranch !== 'all' ? 'AND branch = $3' : '';
-    const params     = selBranch !== 'all'
-      ? [prevStart.toISOString().split('T')[0], endDate.toISOString().split('T')[0], selBranch]
-      : [prevStart.toISOString().split('T')[0], endDate.toISOString().split('T')[0]];
+    const conds  = ["record_status != 'DELETED'", 'appointment_date >= $1::date', 'appointment_date <= $2::date'];
+    const params = [prevStart.toISOString().split('T')[0], endDate.toISOString().split('T')[0]];
+    if (selBranch !== 'all') { params.push(selBranch); conds.push(`branch = $${params.length}`); }
+    pushColumnFilters(conds, params, params.length + 1, req.query.cf);
 
     const { rows } = await pool.query(`
       SELECT branch, booking_status, appointment_date, total_price,
              underage_status, db_status, cancel_validation
       FROM bookings
-      WHERE record_status != 'DELETED'
-        AND appointment_date >= $1::date
-        AND appointment_date <= $2::date
-        ${branchCond}
+      WHERE ${conds.join(' AND ')}
     `, params);
 
     const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
@@ -759,8 +826,7 @@ async function getSalesReport(req, res) {
       }
     });
   } catch (err) {
-    console.error('Sales report error:', err);
-    res.status(500).json({ error: 'Failed to fetch sales report data' });
+    sendError(res, err, 'Sales report error', 'Failed to fetch sales report data');
   }
 }
 
@@ -777,8 +843,7 @@ async function getAgentBookings(req, res) {
     const startDate = req.query.startDate;
     const endDate   = req.query.endDate;
 
-    const VAL_FILTER = `COALESCE(underage_status,'Approved') = 'Approved' AND COALESCE(db_status,'Approved') = 'Approved'`;
-    const conds  = [`record_status != 'DELETED'`, VAL_FILTER];
+    const conds  = [`record_status != 'DELETED'`, COUNTED_FOR_AGENT];
     const params = [];
     let   idx    = 1;
     if (startDate && endDate) {
@@ -789,6 +854,7 @@ async function getAgentBookings(req, res) {
     }
     conds.push(`${SQL_AGENT} = UPPER(TRIM($${idx++}))`); params.push(agent);
     if (status) { conds.push(`LOWER(TRIM(booking_status)) = $${idx++}`); params.push(status.toLowerCase()); }
+    pushColumnFilters(conds, params, idx, req.query.cf);
 
     const { rows } = await pool.query(`
       SELECT record_id, appointment_date, appointment_time, first_name, last_name,
@@ -817,8 +883,7 @@ async function getAgentBookings(req, res) {
       })),
     });
   } catch (err) {
-    console.error('Agent bookings error:', err);
-    res.status(500).json({ error: 'Failed to fetch agent bookings' });
+    sendError(res, err, 'Agent bookings error', 'Failed to fetch agent bookings');
   }
 }
 
@@ -834,17 +899,22 @@ async function getSalesBookings(req, res) {
       return res.status(400).json({ error: 'branch, startDate and endDate are required' });
     }
 
+    const conds = [
+      "record_status != 'DELETED'", 'branch = $1',
+      'appointment_date >= $2::date AND appointment_date <= $3::date',
+      "LOWER(REGEXP_REPLACE(TRIM(booking_status), '\\s+', ' ', 'g')) = ANY($4::text[])",
+    ];
+    const params = [branch, startDate, endDate, [...SALE_STATUSES]];
+    pushColumnFilters(conds, params, 5, req.query.cf);
+
     const { rows } = await pool.query(`
       SELECT record_id, appointment_date, appointment_time, first_name, last_name,
              treatment, booking_status, total_price, payment_mode, agent, is_promo_hunter
       FROM bookings
-      WHERE record_status != 'DELETED'
-        AND branch = $1
-        AND appointment_date >= $2::date AND appointment_date <= $3::date
-        AND LOWER(REGEXP_REPLACE(TRIM(booking_status), '\\s+', ' ', 'g')) = ANY($4::text[])
+      WHERE ${conds.join(' AND ')}
       ORDER BY appointment_date DESC, total_price DESC
       LIMIT 1000
-    `, [branch, startDate, endDate, [...SALE_STATUSES]]);
+    `, params);
 
     res.json({
       success: true,
@@ -863,8 +933,7 @@ async function getSalesBookings(req, res) {
       })),
     });
   } catch (err) {
-    console.error('Sales bookings error:', err);
-    res.status(500).json({ error: 'Failed to fetch sales bookings' });
+    sendError(res, err, 'Sales bookings error', 'Failed to fetch sales bookings');
   }
 }
 
