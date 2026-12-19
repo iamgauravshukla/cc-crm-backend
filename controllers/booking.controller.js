@@ -19,6 +19,16 @@ const cleanBookingInput = (body) => {
   return d;
 };
 const PHONE_PATTERN = /^[0-9+()\-\s./]{5,30}$/;
+// An email is a real address or "N/A" when the client gave none (stored as "N/A")
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_RULE = 'Email must be a valid address (with @) or N/A';
+const cleanEmail = (v) => {
+  const e = String(v ?? '').trim();
+  if (!e) return { value: '' };
+  if (/^n\/?a$/i.test(e)) return { value: 'N/A' };
+  return EMAIL_PATTERN.test(e) ? { value: e } : { error: EMAIL_RULE };
+};
+const VALIDATION_STATUSES = ['Approved', 'Pending', 'Rejected'];
 
 // A bad filter is the caller's mistake (400), anything else is ours (500)
 const sendError = (res, err, label, message) => {
@@ -376,7 +386,7 @@ const BULK_FIELDS = {
   firstName:          { label: 'First Name', col: 'first_name', type: 'text', required: true, max: 100, single: true },
   lastName:           { label: 'Last Name', col: 'last_name', type: 'text', required: true, max: 100, single: true },
   phone:              { label: 'Phone', col: 'phone', type: 'text', required: true, max: 30, single: true },
-  email:              { label: 'Email', col: 'email', type: 'text', max: 200, single: true },
+  email:              { label: 'Email', col: 'email', type: 'email', max: 200, single: true },
   socialMedia:        { label: 'Instagram', col: 'social_media', type: 'text', max: 200, single: true },
   companionFirstName: { label: 'Companion First Name', col: 'companion_first_name', type: 'text', max: 100, single: true },
   companionLastName:  { label: 'Companion Last Name', col: 'companion_last_name', type: 'text', max: 100, single: true },
@@ -396,9 +406,47 @@ const parseBulkValue = (def, raw) => {
     case 'date':  return /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(Date.parse(v)) ? { value: v } : { error: 'is not a valid date' };
     case 'time':  return /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? { value: formatTime12h(v) } : { error: 'is not a valid time' };
     case 'phone': return PHONE_PATTERN.test(v) ? { value: v } : { error: 'is not a valid phone number' };
+    case 'email': { const e = cleanEmail(v); return e.error ? { error: 'must be a valid address (with @) or N/A' } : { value: e.value }; }
     default:      return { value: v };
   }
 };
+
+// ── Master Bookings totals row ──────────────────────────────────────────────
+const US = `COALESCE(underage_status, 'Approved')`;
+const DS = `COALESCE(db_status, 'Approved')`;
+const SALE_SQL = `LOWER(TRIM(booking_status)) IN ('arrived & bought', 'comeback & bought', 'arrived not potential')`;
+const SUMMARY_COLUMNS = [
+  // [key, grouping flag, value column, tidy-up so case variants share one segment]
+  ['status',         'g_status', 'booking_status', v => (v || '').trim()],
+  ['promo',          'g_promo',  'promo',          v => (v || '').trim().toUpperCase()],
+  // Payment Mode sometimes holds pasted notes; anything but the three modes or blank is "Other"
+  ['paymentMode',    'g_pay',    'payment_mode',   v => { const m = normalizePaymentMode(v); return ['Cash', 'Debit', 'Credit', ''].includes(m) ? m : 'Other'; }],
+  ['gender',         'g_gender', 'gender',         v => { const g = normalizeGender(v); return ['Female', 'Male', ''].includes(g) ? g : 'Other'; }],
+  ['underageStatus', 'g_us',     'us',             v => v],
+  ['dbStatus',       'g_ds',     'ds',             v => v],
+];
+function buildListSummary(rows, grand, withPrice) {
+  const columns = {};
+  for (const [key, flag, col, tidy] of SUMMARY_COLUMNS) {
+    const merged = new Map();   // lower-case value → { value, count }; most common spelling wins
+    for (const r of rows.filter(x => !x[flag])) {
+      const value = tidy(r[col]) || '';
+      const k = value.toLowerCase();
+      const m = merged.get(k) || { value, count: 0, best: 0 };
+      if (r.n > m.best) { m.value = value; m.best = r.n; }
+      m.count += r.n;
+      merged.set(k, m);
+    }
+    columns[key] = [...merged.values()].map(({ value, count }) => ({ value, count })).sort((a, b) => b.count - a.count);
+  }
+  return {
+    total: grand.n,
+    withAge: grand.ages || 0,
+    avgAge: grand.ages ? +(grand.age_sum / grand.ages).toFixed(1) : null,
+    ...(withPrice ? { priceSum: +(grand.price || 0).toFixed(2), salesSum: +(grand.sales || 0).toFixed(2) } : {}),
+    columns,
+  };
+}
 
 // WHERE shared by the Master Bookings table, its CSV export and "select all matching",
 // so all three always describe exactly the same rows.
@@ -427,6 +475,9 @@ class BookingController {
       if (error) return res.status(400).json({ error: error.details[0].message });
 
       const d = value;
+      const email = cleanEmail(d.email);
+      if (email.error) return res.status(400).json({ error: email.error });
+      d.email = email.value;
       // Guard against any client-side float drift on the price (e.g. 599.98 for 600) — store clean 2-decimal pesos.
       if (typeof d.totalPrice === 'number') d.totalPrice = Math.round(d.totalPrice * 100) / 100;
       const recordId = `BK-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${uuidv4().slice(0,8).toUpperCase()}`;
@@ -548,7 +599,7 @@ class BookingController {
   async getOldBookings(req, res) {
     try {
       const page      = Math.max(1, parseInt(req.query.page)  || 1);
-      const limit     = Math.min(200, parseInt(req.query.limit) || 50);
+      const limit     = Math.min(500, parseInt(req.query.limit) || 50);
       const sortOrder = req.query.sortOrder  || 'newest';
       const sortField = req.query.sortField  || 'appointment_date';
 
@@ -575,8 +626,21 @@ class BookingController {
         TIME_SORT = `, ${expr} ${ORDER} NULLS LAST`;
       }
 
-      const [{ rows: countRows }, { rows }] = await Promise.all([
-        pool.query(`SELECT COUNT(*) AS total FROM bookings ${WHERE}`, params),
+      const [{ rows: sumRows }, { rows }] = await Promise.all([
+        // Totals row: every matching booking, not just this page. One pass, a count per
+        // value for each coloured column, plus the grand total (all GROUPING bits set).
+        pool.query(`
+          SELECT GROUPING(booking_status) AS g_status, GROUPING(promo) AS g_promo,
+                 GROUPING(payment_mode) AS g_pay, GROUPING(gender) AS g_gender,
+                 GROUPING(${US}) AS g_us, GROUPING(${DS}) AS g_ds,
+                 booking_status, promo, payment_mode, gender, ${US} AS us, ${DS} AS ds,
+                 COUNT(*)::int AS n,
+                 COUNT(*) FILTER (WHERE age > 0)::int AS ages,
+                 COALESCE(SUM(age) FILTER (WHERE age > 0), 0)::float AS age_sum,
+                 COALESCE(SUM(total_price), 0)::float AS price,
+                 COALESCE(SUM(total_price) FILTER (WHERE ${SALE_SQL}), 0)::float AS sales
+          FROM bookings ${WHERE}
+          GROUP BY GROUPING SETS ((booking_status), (promo), (payment_mode), (gender), (${US}), (${DS}), ())`, params),
         pool.query(`
           SELECT
             record_id, created_at, branch, booking_status AS status,
@@ -601,8 +665,10 @@ class BookingController {
         `, params)
       ]);
 
-      const total      = parseInt(countRows[0].total);
+      const grand      = sumRows.find(r => r.g_status && r.g_promo && r.g_pay && r.g_gender && r.g_us && r.g_ds) || { n: 0 };
+      const total      = grand.n;
       const totalPages = Math.ceil(total / limit);
+      const summary    = buildListSummary(sumRows, grand, req.user?.role !== 'Agent');
 
       const bookings = rows.map(r => ({
         recordId:           r.record_id,
@@ -661,6 +727,7 @@ class BookingController {
 
       res.json({
         bookings,
+        summary,
         pagination: { page, limit, total, totalPages, hasNext: page < totalPages, hasPrev: page > 1 }
       });
     } catch (err) {
@@ -754,6 +821,11 @@ class BookingController {
       if (d.promo && d.promo.length > 200) {
         return res.status(400).json({ error: 'Promo must be 200 characters or fewer' });
       }
+      for (const k of ['underageStatus', 'dbStatus']) {
+        if (d[k] !== undefined && !VALIDATION_STATUSES.includes(d[k])) {
+          return res.status(400).json({ error: `${k === 'dbStatus' ? 'Double Booking' : 'Underage'} Status must be one of ${VALIDATION_STATUSES.join(', ')}` });
+        }
+      }
 
       // Guard against client-side float drift on the price — store clean 2-decimal pesos.
       if (d.totalPrice !== undefined && d.totalPrice !== null && d.totalPrice !== '') {
@@ -767,6 +839,14 @@ class BookingController {
       if (!existing.length) return res.status(404).json({ error: 'Booking not found' });
 
       const cur = existing[0];
+
+      // Only a changed email is checked, so older bookings with a blank or odd email
+      // can still be saved without touching it
+      if (d.email !== undefined && String(d.email ?? '').trim() !== String(cur.email ?? '').trim()) {
+        const email = cleanEmail(d.email);
+        if (email.error) return res.status(400).json({ error: email.error });
+        d.email = email.value;
+      }
 
       // RBAC: agents cannot change status or agent assignment
       if (user?.role !== 'Admin') {
@@ -846,7 +926,9 @@ class BookingController {
           is_rescheduled   = $44,
           is_promo_hunter  = $46,
           promo            = $47,
-          companion_phone  = $48
+          companion_phone  = $48,
+          underage_status  = $49,
+          db_status        = $50
         WHERE record_id = $45
       `, [
         d.branch           || cur.branch,
@@ -892,7 +974,9 @@ class BookingController {
         recordId,
         d.isPromoHunter  !== undefined ? d.isPromoHunter  : cur.is_promo_hunter,
         d.promo          !== undefined ? (d.promo || null)          : cur.promo,
-        d.companionPhone !== undefined ? (d.companionPhone || null) : cur.companion_phone
+        d.companionPhone !== undefined ? (d.companionPhone || null) : cur.companion_phone,
+        d.underageStatus ?? cur.underage_status,
+        d.dbStatus       ?? cur.db_status
       ]);
 
       // Compute diff and log activity
@@ -926,6 +1010,8 @@ class BookingController {
         ['companion_area',        nv(d.companionArea,   cur.companion_area),           cur.companion_area  ?? ''],
         ['companion_phone',       nv(d.companionPhone,  cur.companion_phone),          cur.companion_phone ?? ''],
         ['promo',                 nv(d.promo,           cur.promo),                    cur.promo           ?? ''],
+        ['underage_status',       d.underageStatus ?? cur.underage_status,                 cur.underage_status],
+        ['db_status',             d.dbStatus       ?? cur.db_status,                       cur.db_status],
         ['remarks',               nv(d.remarks,         cur.remarks),                  cur.remarks         ?? ''],
         ['purchase_details',      nv(d.purchaseDetails, cur.purchase_details),         cur.purchase_details ?? ''],
         ['follow_up_date',        normDate(d.followUpDate !== undefined ? d.followUpDate : cur.follow_up_date), normDate(cur.follow_up_date)],
