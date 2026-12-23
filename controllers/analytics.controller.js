@@ -708,7 +708,7 @@ async function getSalesReport(req, res) {
     const lastMonthYear = curMonth === 0 ? curYear - 1 : curYear;
     const todayStr = today.toISOString().split('T')[0];
 
-    const rangeSales = {}, prevSales = {}, firstHalf = {}, secondHalf = {};
+    const rangeSales = {}, prevSales = {}, firstHalf = {}, secondHalf = {}, rangeCount = {};
     const dailySalesData = {}, monthlySalesData = {}, yearlyMonths = {};
     let dailySalesOverall = 0;
     const dailyBranch = {}, curMonthSales = {}, lastMonthSales = {};
@@ -734,6 +734,7 @@ async function getSalesReport(req, res) {
 
         if (isSale) {
           rangeSales[branch] = (rangeSales[branch] || 0) + price;
+          rangeCount[branch] = (rangeCount[branch] || 0) + 1;
           if (bDate <= midpoint) firstHalf[branch]  = (firstHalf[branch]  || 0) + price;
           else                   secondHalf[branch]  = (secondHalf[branch] || 0) + price;
 
@@ -811,7 +812,9 @@ async function getSalesReport(req, res) {
           branch: br, bookings: bookByBranch[br] || 0, arrivals: arrByBranch[br] || 0,
           arrivalRate: bookByBranch[br] > 0 ? Math.round((arrByBranch[br] || 0) / bookByBranch[br] * 10000) / 100 : 0
         })).sort((a, b) => b.arrivalRate - a.arrivalRate),
-        rangeSales:           { overall: sumBr(rangeSales),  byBranch: fmtBr(rangeSales)  },
+        // count = sale bookings per branch (for the Range Sales Overview tooltip)
+        rangeSales:           { overall: sumBr(rangeSales),  count: Object.values(rangeCount).reduce((s, n) => s + n, 0),
+                                byBranch: fmtBr(rangeSales).map(b => ({ ...b, count: rangeCount[b.branch] || 0 })) },
         previousRangeSales:   { overall: sumBr(prevSales),   byBranch: fmtBr(prevSales)   },
         rangeFirstHalfSales:  { overall: sumBr(firstHalf),   byBranch: fmtBr(firstHalf)   },
         rangeSecondHalfSales: { overall: sumBr(secondHalf),  byBranch: fmtBr(secondHalf)  },

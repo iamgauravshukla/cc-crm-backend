@@ -3,6 +3,8 @@ const { v4: uuidv4 } = require('uuid');
 const Joi = require('joi');
 const pool = require('../db/pool');
 const { pushColumnFilters, pushSearch, FilterError, FULL_NAME, normValue, likeValue } = require('../services/bookingFilters.service');
+const { parsePhone, phoneNorm: toPhoneNorm, phoneKeys, displayPhone } = require('../utils/phone');
+const { bookingsWorkbook } = require('../services/bookingExport.service');
 
 const MAX_BULK = 1000;
 
@@ -18,7 +20,6 @@ const cleanBookingInput = (body) => {
   for (const k of SINGLE_LINE_FIELDS) if (k in d) d[k] = cleanLine(d[k]);
   return d;
 };
-const PHONE_PATTERN = /^[0-9+()\-\s./]{5,30}$/;
 // An email is a real address or "N/A" when the client gave none (stored as "N/A")
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const EMAIL_RULE = 'Email must be a valid address (with @) or N/A';
@@ -28,6 +29,7 @@ const cleanEmail = (v) => {
   if (/^n\/?a$/i.test(e)) return { value: 'N/A' };
   return EMAIL_PATTERN.test(e) ? { value: e } : { error: EMAIL_RULE };
 };
+const PHONE_FIELDS = [['phone', 'Phone'], ['companionPhone', 'Companion number']];
 const VALIDATION_STATUSES = ['Approved', 'Pending', 'Rejected'];
 
 // A bad filter is the caller's mistake (400), anything else is ours (500)
@@ -62,8 +64,7 @@ const bookingSchema = Joi.object({
   companionTreatment:  Joi.string().allow('', null).optional(),
   companionGender:     Joi.string().valid('Male', 'Female', '').allow('', null).optional(),
   companionArea:       Joi.string().allow('', null).optional(),
-  companionPhone:      Joi.string().pattern(PHONE_PATTERN).allow('', null).optional()
-                          .messages({ 'string.pattern.base': 'Companion number must be a valid phone number' }),
+  companionPhone:      Joi.string().allow('', null).optional(),
   promo:               Joi.string().max(200).allow('', null).optional(),
   bookingDetails:      Joi.string().allow('', null).optional(),
   adInteracted:        Joi.string().allow('', null).optional(),
@@ -385,7 +386,7 @@ const BULK_FIELDS = {
   doNotCall:          { label: 'Do Not Call', col: 'do_not_call', type: 'bool' },
   firstName:          { label: 'First Name', col: 'first_name', type: 'text', required: true, max: 100, single: true },
   lastName:           { label: 'Last Name', col: 'last_name', type: 'text', required: true, max: 100, single: true },
-  phone:              { label: 'Phone', col: 'phone', type: 'text', required: true, max: 30, single: true },
+  phone:              { label: 'Phone', col: 'phone', type: 'phone', required: true, single: true },
   email:              { label: 'Email', col: 'email', type: 'email', max: 200, single: true },
   socialMedia:        { label: 'Instagram', col: 'social_media', type: 'text', max: 200, single: true },
   companionFirstName: { label: 'Companion First Name', col: 'companion_first_name', type: 'text', max: 100, single: true },
@@ -405,7 +406,7 @@ const parseBulkValue = (def, raw) => {
     case 'age':   { const n = Number(v); return Number.isInteger(n) && n >= 1 && n <= 150 ? { value: n } : { error: 'must be between 1 and 150' }; }
     case 'date':  return /^\d{4}-\d{2}-\d{2}$/.test(v) && !isNaN(Date.parse(v)) ? { value: v } : { error: 'is not a valid date' };
     case 'time':  return /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? { value: formatTime12h(v) } : { error: 'is not a valid time' };
-    case 'phone': return PHONE_PATTERN.test(v) ? { value: v } : { error: 'is not a valid phone number' };
+    case 'phone': return parsePhone(v);
     case 'email': { const e = cleanEmail(v); return e.error ? { error: 'must be a valid address (with @) or N/A' } : { value: e.value }; }
     default:      return { value: v };
   }
@@ -466,6 +467,29 @@ const buildListWhere = (q) => {
   return { where: `WHERE ${conds.join(' AND ')}`, params };
 };
 
+// Columns of the Master Bookings export, in order
+const EXPORT_COLS = [
+  ['Record ID','record_id'], ['Created At','created_at'], ['Branch','branch'],
+  ['Status','booking_status'], ['Booking Date','booking_date'], ['Booking Time','booking_time'],
+  ['Appointment Date','appointment_date'],
+  ['Appointment Time','appointment_time'], ['First Name','first_name'],
+  ['Last Name','last_name'], ['Age','age'], ['Gender','gender'],
+  ['Phone','phone'], ['Email','email'], ['Social Media','social_media'],
+  ['Treatment','treatment'], ['Promo','promo'], ['Area','area'], ['Freebie','freebie'],
+  ['Total Price','total_price'], ['Payment Mode','payment_mode'],
+  ['Agent','agent'], ['Ad Interacted','ad_interacted'],
+  ['Booking Details','booking_details'], ['Remarks','remarks'],
+  ['Purchase Details','purchase_details'],
+  ['Companion First Name','companion_first_name'],
+  ['Companion Last Name','companion_last_name'],
+  ['Companion Number','companion_phone'],
+  ['Companion Age','companion_age'], ['Companion Gender','companion_gender'],
+  ['Companion Freebie','companion_freebie'], ['Companion Treatment','companion_treatment'],
+  ['OTS','is_ots'], ['Ad ID Status (incorrect)','is_ad_id'], ['Meta Conversion','is_meta_conversion'], ['Companion Flag','is_companion'],
+  ['High Priority','is_high_priority'], ['Promo Hunter Status','promo_hunter_status'],
+  ['Follow-up Date','follow_up_date'],
+];
+
 class BookingController {
 
   // ── createBooking ──────────────────────────────────────────────────────────
@@ -478,6 +502,12 @@ class BookingController {
       const email = cleanEmail(d.email);
       if (email.error) return res.status(400).json({ error: email.error });
       d.email = email.value;
+      // Every number is stored in one format ("0917 123 4567")
+      for (const [k, label] of PHONE_FIELDS) {
+        const phone = parsePhone(d[k]);
+        if (phone.error) return res.status(400).json({ error: `${label} ${phone.error}` });
+        d[k] = phone.value;
+      }
       // Guard against any client-side float drift on the price (e.g. 599.98 for 600) — store clean 2-decimal pesos.
       if (typeof d.totalPrice === 'number') d.totalPrice = Math.round(d.totalPrice * 100) / 100;
       const recordId = `BK-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${uuidv4().slice(0,8).toUpperCase()}`;
@@ -511,7 +541,7 @@ class BookingController {
 
       // Normalized fields
       const emailNorm   = normalizeEmail(d.email);
-      const phoneNorm   = (d.phone        || '').replace(/\D/g, '');
+      const phoneNorm   = toPhoneNorm(d.phone);
       const socialNorm  = (d.socialMedia  || '').toLowerCase().trim();
       const fullName    = normValue(`${d.firstName} ${d.lastName}`);
       const companionFN = (d.companionFirstName || '').trim() && (d.companionLastName || '').trim()
@@ -815,9 +845,6 @@ class BookingController {
       const d        = cleanBookingInput(req.body || {});
       const user     = req.user;
 
-      if (d.companionPhone && !PHONE_PATTERN.test(d.companionPhone)) {
-        return res.status(400).json({ error: 'Companion number must be a valid phone number' });
-      }
       if (d.promo && d.promo.length > 200) {
         return res.status(400).json({ error: 'Promo must be 200 characters or fewer' });
       }
@@ -841,11 +868,18 @@ class BookingController {
       const cur = existing[0];
 
       // Only a changed email is checked, so older bookings with a blank or odd email
-      // can still be saved without touching it
+      // can still be saved without touching it (same for the phone numbers below)
       if (d.email !== undefined && String(d.email ?? '').trim() !== String(cur.email ?? '').trim()) {
         const email = cleanEmail(d.email);
         if (email.error) return res.status(400).json({ error: email.error });
         d.email = email.value;
+      }
+      for (const [k, label] of PHONE_FIELDS) {
+        const stored = k === 'phone' ? cur.phone : cur.companion_phone;
+        if (d[k] === undefined || String(d[k] ?? '').trim() === String(stored ?? '').trim()) continue;
+        const phone = parsePhone(d[k]);
+        if (phone.error) return res.status(400).json({ error: `${label} ${phone.error}` });
+        d[k] = phone.value;
       }
 
       // RBAC: agents cannot change status or agent assignment
@@ -870,7 +904,7 @@ class BookingController {
 
       // Normalized fields
       const emailNorm   = normalizeEmail(d.email || cur.email);
-      const phoneNorm   = (d.phone       || cur.phone        || '').replace(/\D/g, '');
+      const phoneNorm   = toPhoneNorm(d.phone || cur.phone);
       const socialNorm  = (d.socialMedia || cur.social_media || '').toLowerCase().trim();
       const fullName    = normValue(`${d.firstName || cur.first_name || ''} ${d.lastName || cur.last_name || ''}`);
       const companionFN = (d.companionFirstName || cur.companion_first_name || '').trim() &&
@@ -1775,7 +1809,8 @@ class BookingController {
   }
 
   // ── exportBookings ─────────────────────────────────────────────────────────
-  // GET /api/bookings/export  — same filters as getOldBookings, returns CSV
+  // GET /api/bookings/export  — same filters as getOldBookings. ?format=xlsx returns an
+  // Excel file (long Ad IDs and phone numbers stay exact); without it, a plain CSV
   async exportBookings(req, res) {
     try {
       const { where: WHERE, params } = buildListWhere(req.query);
@@ -1792,39 +1827,24 @@ class BookingController {
         ORDER BY appointment_date DESC NULLS LAST, created_at DESC
       `, params);
 
-      const CSV_COLS = [
-        ['Record ID','record_id'], ['Created At','created_at'], ['Branch','branch'],
-        ['Status','booking_status'], ['Booking Date','booking_date'], ['Booking Time','booking_time'],
-        ['Appointment Date','appointment_date'],
-        ['Appointment Time','appointment_time'], ['First Name','first_name'],
-        ['Last Name','last_name'], ['Age','age'], ['Gender','gender'],
-        ['Phone','phone'], ['Email','email'], ['Social Media','social_media'],
-        ['Treatment','treatment'], ['Promo','promo'], ['Area','area'], ['Freebie','freebie'],
-        ['Total Price','total_price'], ['Payment Mode','payment_mode'],
-        ['Agent','agent'], ['Ad Interacted','ad_interacted'],
-        ['Booking Details','booking_details'], ['Remarks','remarks'],
-        ['Purchase Details','purchase_details'],
-        ['Companion First Name','companion_first_name'],
-        ['Companion Last Name','companion_last_name'],
-        ['Companion Number','companion_phone'],
-        ['Companion Age','companion_age'], ['Companion Gender','companion_gender'],
-        ['Companion Freebie','companion_freebie'], ['Companion Treatment','companion_treatment'],
-        ['OTS','is_ots'], ['Ad ID Status (incorrect)','is_ad_id'], ['Meta Conversion','is_meta_conversion'], ['Companion Flag','is_companion'],
-        ['High Priority','is_high_priority'], ['Promo Hunter Status','promo_hunter_status'],
-        ['Follow-up Date','follow_up_date'],
-      ];
+      const dateStr = new Date().toISOString().slice(0, 10);
+      if (req.query.format === 'xlsx') {
+        const file = await bookingsWorkbook(rows, EXPORT_COLS);
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename="bookings-${dateStr}.xlsx"`);
+        return res.send(file);
+      }
 
       const escCsv = v => {
         if (v === null || v === undefined) return '';
         const s = String(v);
-        return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
+        return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
       };
 
-      const header = CSV_COLS.map(([h]) => h).join(',');
-      const lines  = rows.map(r => CSV_COLS.map(([, k]) => escCsv(r[k])).join(','));
+      const header = EXPORT_COLS.map(([h]) => h).join(',');
+      const lines  = rows.map(r => EXPORT_COLS.map(([, k]) => escCsv(r[k])).join(','));
       const csv    = [header, ...lines].join('\r\n');
 
-      const dateStr = new Date().toISOString().slice(0, 10);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="bookings-${dateStr}.csv"`);
       res.send('﻿' + csv); // BOM for Excel UTF-8 compatibility
@@ -1987,7 +2007,7 @@ class BookingController {
         await client.query(
           `UPDATE bookings SET full_name_norm = $1, companion_full_name_norm = $2, email_norm = $3, phone_norm = $4, social_norm = $5 WHERE record_id = $6`,
           [normValue(`${r.first_name || ''} ${r.last_name || ''}`), companion, normalizeEmail(r.email),
-           (r.phone || '').replace(/\D/g, ''), normValue(r.social_media), r.record_id]
+           toPhoneNorm(r.phone), normValue(r.social_media), r.record_id]
         );
       }
 
@@ -2060,13 +2080,14 @@ class BookingController {
 
       const conds  = ["record_status != 'DELETED'", `(
             TRIM(phone) = $1
+            OR phone_norm = ANY($4::text[])
             OR LOWER(TRIM(COALESCE(email,''))) = $2
             OR LOWER(TRIM(COALESCE(social_media,''))) = $2
             OR ${FULL_NAME} LIKE $3
             OR full_name_norm LIKE $3
           )`];
-      const params = [query, normValue(query), likeValue(query)];
-      pushColumnFilters(conds, params, 4, req.query.cf);
+      const params = [query, normValue(query), likeValue(query), phoneKeys(query)];
+      pushColumnFilters(conds, params, 5, req.query.cf);
 
       const { rows } = await pool.query(`
         SELECT record_id, created_at, branch, booking_status, appointment_date, appointment_time,
@@ -2217,10 +2238,10 @@ async function checkPromoHunter(firstName, lastName, email, phone, socialMedia, 
     const companionFull   = companionFirstName && companionLastName
       ? normValue(`${companionFirstName} ${companionLastName}`) : '';
     const emailNorm       = normalizeEmail(email);
-    const phoneNorm       = (phone       || '').replace(/\D/g, '');
+    const phones          = phoneKeys(phone);   // the same number under any prefix (0…, 63…, bare)
     const socialNorm      = (socialMedia || '').toLowerCase().trim();
 
-    if (!fullName && !emailNorm && !phoneNorm && !socialNorm && !companionFull) {
+    if (!fullName && !emailNorm && !phones.length && !socialNorm && !companionFull) {
       return { status: 'Scheduled', matchReason: '', matchedSource: '', matchedRow: '', matchCount: 0 };
     }
 
@@ -2232,13 +2253,13 @@ async function checkPromoHunter(firstName, lastName, email, phone, socialMedia, 
         AND (
           ($1 != '' AND full_name_norm = $1)
           OR ($2 != '' AND email_norm = $2)
-          OR ($3 != '' AND phone_norm = $3)
+          OR phone_norm = ANY($3::text[])
           OR ($4 != '' AND social_norm = $4)
           OR ($1 != '' AND companion_full_name_norm = $1)
           OR ($5 != '' AND full_name_norm = $5)
         )
       LIMIT 5
-    `, [fullName, emailNorm, phoneNorm, socialNorm, companionFull]);
+    `, [fullName, emailNorm, phones, socialNorm, companionFull]);
 
     if (!rows.length) {
       return { status: 'Scheduled', matchReason: '', matchedSource: '', matchedRow: '', matchCount: 0 };
@@ -2249,7 +2270,7 @@ async function checkPromoHunter(firstName, lastName, email, phone, socialMedia, 
 
     if (fullName && first.full_name_norm === fullName)                 { matchReason = 'Customer Name Match'; }
     else if (emailNorm && first.email_norm === emailNorm)               { matchReason = 'Email Match'; }
-    else if (phoneNorm && first.phone_norm === phoneNorm)               { matchReason = 'Phone Match'; }
+    else if (phones.includes(first.phone_norm))                          { matchReason = 'Phone Match'; }
     else if (socialNorm && first.social_norm === socialNorm)            { matchReason = 'Social Media Match'; }
     else if (companionFull && first.companion_full_name_norm === companionFull) { matchReason = 'Previously Companion'; matchedAs = 'companion'; }
     else if (companionFull && first.full_name_norm === companionFull)   { matchReason = 'Companion Match (was customer)'; matchedAs = 'companion'; }

@@ -1,4 +1,5 @@
 'use strict';
+const { phoneKeys, phoneSearchPatterns } = require('../utils/phone');
 // One filter vocabulary for every screen that lists or aggregates bookings
 // (Master Bookings + CSV, Kanban, Customer Lookup, Sales Report, Agent and Ad
 // Performance). The client sends `cf`: a JSON array of
@@ -9,10 +10,12 @@ const TODAY = "(NOW() AT TIME ZONE 'Asia/Manila')::date";
 
 // Case- and whitespace-insensitive view of a text column
 const norm = (expr) => `LOWER(REGEXP_REPLACE(TRIM(COALESCE(${expr},'')), '\\s+', ' ', 'g'))`;
+const digits = (col) => `REGEXP_REPLACE(COALESCE(${col},''), '\\D', '', 'g')`;
 const normValue = (v) => String(v ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
 const likeValue = (v) => `%${normValue(v).replace(/[\\%_]/g, '\\$&')}%`;
 
 const text  = (col) => ({ kind: 'text',  col });
+const phone = (col) => ({ kind: 'phone', col });
 const bool  = (col) => ({ kind: 'bool',  col });
 const range = (col) => ({ kind: 'range', col });
 const date  = (col) => ({ kind: 'date',  col });
@@ -44,7 +47,7 @@ const FIELDS = {
   firstName:          text('first_name'),
   lastName:           text('last_name'),
   gender:             text('gender'),
-  phone:              text('phone'),
+  phone:              phone('phone'),
   email:              text('email'),
   socialMedia:        text('social_media'),
   bookingDetails:     text('booking_details'),
@@ -53,7 +56,7 @@ const FIELDS = {
   adInteracted:       text('ad_interacted'),
   companionFirstName: text('companion_first_name'),
   companionLastName:  text('companion_last_name'),
-  companionPhone:     text('companion_phone'),
+  companionPhone:     phone('companion_phone'),
   companionGender:    text('companion_gender'),
   companionTreatment: text('companion_treatment'),
   companionFreebie:   text('companion_freebie'),
@@ -121,7 +124,7 @@ function condition(f, bind) {
   }
 
   if (f.op === 'empty' || f.op === 'notEmpty') {
-    const isEmpty = def.kind === 'text' ? `NULLIF(TRIM(${col}),'') IS NULL` : `${col} IS NULL`;
+    const isEmpty = def.kind === 'text' || def.kind === 'phone' ? `NULLIF(TRIM(${col}),'') IS NULL` : `${col} IS NULL`;
     return f.op === 'empty' ? isEmpty : `NOT (${isEmpty})`;
   }
 
@@ -144,6 +147,20 @@ function condition(f, bind) {
   }
 
   if (!values.length) throw new FilterError(`Enter a value for ${f.field}`);
+  if (def.kind === 'phone') {
+    // 0917…, 63917… and 917… are the same number, with or without spaces
+    const keys = values.flatMap(phoneKeys), likes = values.flatMap(phoneSearchPatterns);
+    const same = [`${norm(col)} = ANY(${bind(values)}::text[])`];
+    if (f.op === 'is' || f.op === 'isNot') {
+      if (keys.length) same.push(`${digits(col)} = ANY(${bind(keys)}::text[])`);
+      return `${f.op === 'isNot' ? 'NOT ' : ''}(${same.join(' OR ')})`;
+    }
+    if (f.op === 'contains' || f.op === 'notContains') {
+      same.push(...values.map(v => `${norm(col)} LIKE ${bind(likeValue(v))}`));
+      if (likes.length) same.push(`${digits(col)} LIKE ANY(${bind(likes)}::text[])`);
+      return `${f.op === 'notContains' ? 'NOT ' : ''}(${same.join(' OR ')})`;
+    }
+  }
   switch (f.op) {
     case 'is':          return `${norm(col)} = ANY(${bind(values)}::text[])`;
     case 'isNot':       return `NOT (${norm(col)} = ANY(${bind(values)}::text[]))`;
@@ -174,7 +191,14 @@ function pushSearch(conds, params, idx, search) {
   const p = `$${idx++}`;
   params.push(likeValue(search));
   const cols = ['full_name_norm', 'email', 'phone', 'social_media', 'agent', 'treatment', 'branch', 'promo', 'companion_phone', 'companion_full_name_norm'];
-  conds.push(`(${[FULL_NAME, COMPANION_FULL_NAME, ...cols.map(norm)].map(e => `${e} LIKE ${p}`).join(' OR ')})`);
+  const any = [FULL_NAME, COMPANION_FULL_NAME, ...cols.map(norm)].map(e => `${e} LIKE ${p}`);
+  const phones = phoneSearchPatterns(search);
+  if (phones.length) {
+    const q = `$${idx++}`;
+    params.push(phones);
+    any.push(...['phone', 'companion_phone'].map(c => `${digits(c)} LIKE ANY(${q}::text[])`));
+  }
+  conds.push(`(${any.join(' OR ')})`);
   return idx;
 }
 

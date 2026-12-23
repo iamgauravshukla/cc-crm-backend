@@ -1,6 +1,7 @@
 'use strict';
 const Joi  = require('joi');
 const pool = require('../db/pool');
+const { phoneNorm, phoneKeys, phoneSearchPatterns, displayPhone } = require('../utils/phone');
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 const phFmt   = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila' });
@@ -10,7 +11,6 @@ const addDays = (dateStr, days) => {
   d.setUTCDate(d.getUTCDate() + days);
   return d.toISOString().split('T')[0];
 };
-const normPhone = (p) => String(p || '').replace(/\D/g, '');
 
 const packageSchema = Joi.object({
   firstName:     Joi.string().trim().min(1).max(120).required(),
@@ -107,6 +107,8 @@ async function createPackage(req, res) {
     const { error, value: d } = packageSchema.validate(req.body || {});
     if (error) return res.status(400).json({ error: error.details[0].message });
 
+    d.phone = displayPhone(d.phone);   // same format as bookings
+
     const code = `PKG-${phToday().replace(/-/g, '')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
 
     await client.query('BEGIN');
@@ -117,7 +119,7 @@ async function createPackage(req, res) {
          source_booking_id, created_by, created_by_name)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
        RETURNING *`,
-      [code, d.firstName, d.lastName, d.phone || null, normPhone(d.phone) || null,
+      [code, d.firstName, d.lastName, d.phone || null, phoneNorm(d.phone) || null,
        d.email || null, d.branch, d.treatment, d.totalSessions, d.gapDays,
        d.priceTotal, d.startDate, d.expiryDate || null, d.notes || null,
        d.sourceBookingId || null, req.user?.userId || null, req.user?.name || req.user?.email || null]
@@ -163,8 +165,9 @@ async function listPackages(req, res) {
     if (treatment && treatment !== 'All') { conds.push(`LOWER(p.treatment) = $${i++}`); params.push(treatment.toLowerCase()); }
     if (search.trim()) {
       const q = `%${search.trim().toLowerCase()}%`;
-      conds.push(`(LOWER(p.first_name || ' ' || p.last_name) LIKE $${i} OR p.phone_norm LIKE $${i} OR LOWER(COALESCE(p.email,'')) LIKE $${i} OR LOWER(p.package_code) LIKE $${i})`);
-      params.push(q); i++;
+      const phones = phoneSearchPatterns(search);
+      conds.push(`(LOWER(p.first_name || ' ' || p.last_name) LIKE $${i} OR p.phone_norm LIKE $${i} OR p.phone_norm LIKE ANY($${i + 1}::text[]) OR LOWER(COALESCE(p.email,'')) LIKE $${i} OR LOWER(p.package_code) LIKE $${i})`);
+      params.push(q, phones); i += 2;
     }
     const WHERE = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
 
@@ -267,8 +270,8 @@ async function getPackage(req, res) {
             `SELECT p.id, p.package_code, p.treatment, p.branch, p.status, p.total_sessions,
                     (SELECT COUNT(*)::int FROM package_sessions s WHERE s.package_id = p.id AND s.status = 'Done') AS done_count
              FROM treatment_packages p
-             WHERE p.phone_norm = $1 AND p.id <> $2
-             ORDER BY p.created_at DESC`, [pkg.phone_norm, id])
+             WHERE p.phone_norm = ANY($1::text[]) AND p.id <> $2
+             ORDER BY p.created_at DESC`, [phoneKeys(pkg.phone_norm), id])
         : Promise.resolve({ rows: [] }),
     ]);
 
